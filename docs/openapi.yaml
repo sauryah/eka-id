@@ -4,7 +4,8 @@ info:
   version: 1.0.0
   description: >
     Independent, privacy-first digital identity API providing cryptographic ID generation,
-    zero-PII QR verification, and consent-driven selective disclosure.
+    zero-PII QR verification, consent-driven selective disclosure, W3C Verifiable Credentials,
+    and audited identity amendments.
 servers:
   - url: http://localhost:8080/api/v1
     description: Local Development Gateway
@@ -17,10 +18,12 @@ paths:
           description: Service healthy
   /ready:
     get:
-      summary: Readiness probe
+      summary: Readiness probe (database & rate limiter)
       responses:
         '200':
           description: Service ready
+        '503':
+          description: Backing store degraded
   /auth/request-otp:
     post:
       summary: Request verification OTP for contact credentials
@@ -30,6 +33,7 @@ paths:
           application/json:
             schema:
               type: object
+              required: [target]
               properties:
                 target:
                   type: string
@@ -46,7 +50,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [email, phone, password, legal_name, date_of_birth, otp_code]
+              required: [email, password, legal_name, date_of_birth, otp_code]
               properties:
                 email:
                   type: string
@@ -54,6 +58,7 @@ paths:
                   type: string
                 password:
                   type: string
+                  minLength: 8
                 legal_name:
                   type: string
                 date_of_birth:
@@ -103,6 +108,44 @@ paths:
       responses:
         '200':
           description: Public metadata
+  /did/{did}:
+    get:
+      summary: Resolve a did:eka identifier to a W3C DID Document
+      parameters:
+        - name: did
+          in: path
+          required: true
+          schema:
+            type: string
+            example: did:eka:EKA-7K4M-92PX
+      responses:
+        '200':
+          description: W3C DID Document (application/did+ld+json)
+  /credentials/{id}/w3c:
+    get:
+      summary: Export a credential as a signed W3C Verifiable Credential
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: W3C Verifiable Credential JSON-LD
+  /credentials/verify-w3c:
+    post:
+      summary: Cryptographically verify a W3C Verifiable Credential payload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Verification outcome
   /qr/generate:
     post:
       summary: Generate ephemeral verification QR token
@@ -120,6 +163,8 @@ paths:
                     type: string
                 duration_minutes:
                   type: integer
+                  minimum: 1
+                  maximum: 60
       responses:
         '200':
           description: Verification token and URL
@@ -141,12 +186,136 @@ paths:
           description: Verification claims result
   /verification-requests:
     post:
-      summary: Org initiates identity verification request
+      summary: Org initiates identity verification request (ORG_ADMIN / ORG_MEMBER / SYSTEM_ADMIN)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eka_id, purpose, requested_scopes]
+              properties:
+                eka_id:
+                  type: string
+                purpose:
+                  type: string
+                requested_scopes:
+                  type: array
+                  items:
+                    type: string
+                duration_days:
+                  type: integer
+      responses:
+        '201':
+          description: Request recorded
+  /verification-requests/pending:
+    get:
+      summary: List active pending consent requests for authenticated identity
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: List of pending verification requests
+  /verification-requests/{id}/respond:
+    post:
+      summary: Approve or deny a pending verification request
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved:
+                  type: boolean
+      responses:
+        '200':
+          description: Consent response recorded
+  /identities/me/documents:
+    get:
+      summary: List KYC supporting documents for authenticated identity
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Document metadata list
+    post:
+      summary: Upload supporting KYC proof document (PDF/PNG/JPEG/WebP, max 10MB)
       security:
         - BearerAuth: []
       responses:
         '201':
-          description: Request recorded
+          description: Document hashed and stored
+  /identities/me/amendments:
+    get:
+      summary: List identity amendment requests for authenticated identity
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Amendment requests list
+    post:
+      summary: Submit identity attribute amendment request
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Amendment request submitted
+  /admin/identities:
+    get:
+      summary: List all identities (SYSTEM_ADMIN)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Paginated identities
+  /admin/amendments:
+    get:
+      summary: List identity amendment queue (SYSTEM_ADMIN)
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Paginated amendment requests
+  /admin/amendments/{id}/review:
+    post:
+      summary: Approve or reject an identity amendment request (SYSTEM_ADMIN)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved:
+                  type: boolean
+                rejection_reason:
+                  type: string
+      responses:
+        '200':
+          description: Amendment reviewed
 components:
   securitySchemes:
     BearerAuth:

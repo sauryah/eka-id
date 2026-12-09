@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS qr_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS idx_qr_tokens_token ON qr_tokens(token);
+CREATE INDEX IF NOT EXISTS idx_qr_tokens_expires_at ON qr_tokens(expires_at);
 
 -- Credentials table
 CREATE TABLE IF NOT EXISTS credentials (
@@ -164,6 +165,8 @@ CREATE TABLE IF NOT EXISTS duplicate_flags (
     reviewed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_dup_flags_status ON duplicate_flags(status);
 
 -- Identity Documents (Supporting Proofs)
 CREATE TABLE IF NOT EXISTS identity_documents (

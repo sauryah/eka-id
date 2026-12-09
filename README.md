@@ -20,23 +20,30 @@ Imagine an ID card for the digital world that protects your privacy:
 
 ## 2. How to Run It (One Single Command)
 
-### Option A: Using PowerShell
+### Option A: First-Time Setup (Generates `.env` with fresh secrets & boots Docker)
+```powershell
+.\setup.ps1
+```
+*(Or double-click **`setup.bat`** on Windows.)*
+
+### Option B: Using PowerShell (Quick Start)
 Open PowerShell in this folder and run:
 ```powershell
 .\start.ps1
 ```
 
-### Option B: Windows Double-Click
+### Option C: Windows Double-Click
 Double-click the file named **`start.bat`** in this folder.
 
-### Option C: Using Docker directly
+### Option D: Using Docker directly
 ```bash
 docker compose up -d
 ```
 
-That is it! All 4 services (Database, Redis, Backend API, and Web Portal) will start automatically, and your browser will open to:
+That is it! All 5 services (PostgreSQL, Redis, Meilisearch, Backend API, and Web Portal) will start automatically in Docker with zero external services required, and your browser will open to:
 - **Web App**: http://localhost:3000
 - **API Docs**: http://localhost:8080/api/v1/docs
+- **Meilisearch**: http://localhost:7701
 
 ---
 
@@ -46,9 +53,10 @@ You can test every feature right away without typing passwords. On the [Sign In 
 
 | Account Type | Email | Password | What You Can Do |
 | :--- | :--- | :--- | :--- |
-| **Normal User** (John Mathew) | `john.mathew@example.com` | `Password123!` | View your Digital ID Card, create QR codes, approve company requests |
-| **System Admin** | `admin@eka.dev` | `Password123!` | View all registered users, suspend IDs, view audit trail, review duplicates |
-| **Create Your Own ID** | Visit `/register` | Any password | Test the 3-step registration wizard (Demo OTP code: `123456`) |
+| **Normal User** (John Mathew) | `john.mathew@example.com` | `Password123!` | View your Digital ID Card, create QR codes, approve company requests, submit amendments |
+| **Organization Recruiter** (Acme Tech) | `sarah.recruiter@acme.example.com` | `Password123!` | Initiate consent-driven verification requests on `/org` |
+| **System Admin** | `admin@eka.dev` | `Password123!` | View all registered users, suspend IDs, approve amendments, view audit trail, review duplicates |
+| **Create Your Own ID** | Visit `/register` | Any password (8+ chars) | Test the 3-step registration wizard (Demo OTP code: `123456`) |
 
 ---
 
@@ -96,16 +104,33 @@ If you want to look under the hood:
   - Cryptographic Crockford Base32 ID generator: 1.1 trillion permutations
   - JWT authentication & rate limiting
   - Automatic fallback: Works with PostgreSQL or in-memory mode
-- **Frontend**: Next.js 14, React, Tailwind CSS, TypeScript (`apps/web`)
-- **Database**: PostgreSQL 15 (`database/migrations/` and `database/seeds/`)
-- **Cache**: Redis 7
+- **Frontend**: Next.js 14, React, Tailwind CSS, TypeScript (`web`)
+- **Database**: PostgreSQL (`postgres:latest`, `database/migrations/` and `database/seeds/`)
+- **Cache & Rate Limiting**: Redis (`redis:latest`)
+- **Search Engine**: Meilisearch (`getmeili/meilisearch:latest`)
 - **Documentation**:
   - [ARCHITECTURE.md](docs/ARCHITECTURE.md) - Deep architectural diagrams
   - [API.md](docs/API.md) - Complete REST endpoint catalog
   - [SECURITY.md](docs/SECURITY.md) - Threat models and encryption rationale
   - [openapi.yaml](docs/openapi.yaml) - OpenAPI 3.0 specification
 
-### Running the automated test suite:
+### Running the automated test suite & checks:
 ```powershell
-docker run --rm -v "${PWD}/services/api:/app" -w /app golang:1.23-alpine go test -v ./...
+# Backend (Go vet & unit/integration tests)
+docker run --rm -v "${PWD}/services/api:/app" -w /app golang:latest sh -c "go vet ./... && go test -v ./..."
+
+# Frontend (TypeScript check, ESLint & Next.js production build)
+cd web; npx tsc --noEmit; npm run lint; npm run build
 ```
+
+### Key Environment Variables (see `.env.example`):
+| Variable | Default (Dev) | Purpose |
+| :--- | :--- | :--- |
+| `ENVIRONMENT` | `development` | Set to `production` to disable mock OTP and enforce strict secret/CORS validation |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed origins (wildcard `*` rejected in production) |
+| `JWT_SECRET` | *(dev key in `.env.example`)* | Signing secret (minimum 32 bytes; must be overridden in production) |
+| `JWT_EXPIRATION_HOURS` | `24` | JWT token lifetime in hours |
+| `DB_HOST` / `DB_PORT` | `localhost` / `5434` | PostgreSQL connection endpoint (falls back to JSON disk persistence if unavailable) |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` | `localhost` / `6380` / `0` | Redis distributed rate limiter (falls back to in-memory sliding window) |
+| `MEILI_HOST` / `MEILI_PORT` / `MEILI_MASTER_KEY` | `localhost` / `7701` / *(dev key)* | Meilisearch full-text identity search (falls back to SQL/memory lookup) |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | Backend API base URL consumed by Next.js frontend |

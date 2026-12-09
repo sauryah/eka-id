@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+**/node_modules
+**/.next
+**/out
+**/dist
+**/build
+postgres_data
+redis_data
+*.log
+*.exe

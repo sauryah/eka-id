@@ -14,11 +14,21 @@ import (
 )
 
 var (
-	ErrQRTokenNotFound = errors.New("verification unavailable: token is invalid or does not exist")
-	ErrQRTokenExpired  = errors.New("verification unavailable: this verification request has expired")
-	ErrQRTokenUsed     = errors.New("verification unavailable: this single-use verification token has already been used")
+	ErrQRTokenNotFound  = errors.New("verification unavailable: token is invalid or does not exist")
+	ErrQRTokenExpired   = errors.New("verification unavailable: this verification request has expired")
+	ErrQRTokenUsed      = errors.New("verification unavailable: this single-use verification token has already been used")
 	ErrIdentityInactive = errors.New("verification unavailable: identity is not active")
+	ErrInvalidQRScope   = errors.New("invalid QR disclosure scope requested")
 )
+
+var allowedQRScopes = map[string]bool{
+	"identity_valid": true,
+	"legal_name":     true,
+	"dob":            true,
+	"age":            true,
+	"photo":          true,
+	"city_state":     true,
+}
 
 type QRVerificationResult struct {
 	Status            string                 `json:"status"`
@@ -70,9 +80,18 @@ func (s *QRService) GenerateVerificationToken(
 ) (*CreateQRResponse, error) {
 	if len(scopes) == 0 {
 		scopes = []string{"identity_valid", "legal_name"}
+	} else {
+		for _, sc := range scopes {
+			if !allowedQRScopes[sc] {
+				return nil, fmt.Errorf("%w: %s", ErrInvalidQRScope, sc)
+			}
+		}
 	}
+
 	if duration <= 0 {
 		duration = 15 * time.Minute
+	} else if duration > 60*time.Minute {
+		duration = 60 * time.Minute
 	}
 
 	randomBytes := make([]byte, 32)

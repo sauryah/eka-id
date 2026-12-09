@@ -20,19 +20,20 @@ All API responses include standard sliding-window rate limit headers:
 
 ### 1. Health & Observability
 - `GET /health` — Service liveness check (returns W3C compliance status).
-- `GET /ready` — Service readiness probe (checks Redis, DB, and feature engines).
+- `GET /ready` — Service readiness probe (probes PostgreSQL and Redis connectivity).
 - `GET /api/v1/docs` — Interactive OpenAPI 3.0 documentation.
+- `GET /api/v1/openapi.yaml` — Raw OpenAPI 3.0 YAML specification.
 
 ### 2. Authentication
 - `POST /api/v1/auth/request-otp` [Rate Limited: 15 req/min]
   - Body: `{ "target": "user@example.com" }`
-  - Returns: `{ "message": "Verification code dispatched", "dev_otp": "123456" }`
+  - Returns: `{ "message": "Verification code dispatched", "target": "..." }` (plus `dev_otp` when running in non-production mock OTP mode).
 - `POST /api/v1/auth/register` [Rate Limited: 15 req/min]
-  - Body: `{ "email": "...", "phone": "...", "password": "...", "legal_name": "...", "date_of_birth": "YYYY-MM-DD", "otp_code": "123456" }`
-  - Returns: `{ "token": "...", "identity": { "eka_id": "EKA-..." }, "profile": { ... } }`
+  - Body: `{ "email": "...", "phone": "...", "password": "... (min 8 chars)", "legal_name": "...", "date_of_birth": "YYYY-MM-DD", "otp_code": "123456" }`
+  - Returns: `{ "token": "...", "user": { ... }, "identity": { "eka_id": "EKA-..." }, "profile": { ... } }`
 - `POST /api/v1/auth/login` [Rate Limited: 15 req/min]
   - Body: `{ "email": "...", "password": "..." }`
-  - Returns: JWT session token and user details.
+  - Returns: JWT session token, user, identity, and profile details.
 
 ### 3. Identities & Decentralized Identifiers (DID)
 - `GET /api/v1/identities/me` [Authorized]
@@ -46,30 +47,40 @@ All API responses include standard sliding-window rate limit headers:
 - `GET /api/v1/credentials/{id}/w3c` [Public]
   - Exports an individual credential as a signed W3C Verifiable Credential (`application/credential+ld+json`).
 - `POST /api/v1/credentials/verify-w3c` [Public]
-  - Cryptographically verifies a W3C Verifiable Credential payload, checking signatures, issuer DID, and expiration date.
+  - Cryptographically verifies a W3C Verifiable Credential payload, checking Ed25519 signatures, issuer DID, and expiration date.
 - `POST /api/v1/qr/generate` [Authorized]
-  - Body: `{ "scopes": ["identity_valid", "legal_name"], "duration_minutes": 15 }`
-  - Returns: `{ "token": "...", "verify_url": "...", "expires_at": "..." }`
+  - Body: `{ "scopes": ["identity_valid", "legal_name"], "duration_minutes": 15 }` (1–60 minutes; allowed scopes: `identity_valid`, `legal_name`, `dob`, `age`, `photo`, `city_state`)
+  - Returns: `{ "token": "...", "verify_url": "...", "expires_at": "...", "allowed_scopes": [...] }`
 - `POST /api/v1/qr/verify` [Public, 60 req/min]
   - Body: `{ "token": "..." }`
   - Returns: `{ "status": "VERIFIED", "did": "did:eka:...", "disclosed_claims": { ... }, "verifiable_presentation": { ... } }`
 
-### 5. Verification Requests (Consent Flow)
-- `POST /api/v1/verification-requests` [Authorized Org]
-  - Body: `{ "eka_id": "...", "purpose": "...", "requested_scopes": [...] }`
+### 5. Verification Requests (Consent Flow) & Real-Time Events
+- `POST /api/v1/verification-requests` [Authorized: `ORG_ADMIN`, `ORG_MEMBER`, or `SYSTEM_ADMIN`]
+  - Body: `{ "eka_id": "...", "purpose": "...", "requested_scopes": [...], "duration_days": 7 }`
 - `GET /api/v1/verification-requests/pending` [Authorized User]
-  - Lists pending requests awaiting user consent.
+  - Lists active pending requests awaiting user consent.
 - `POST /api/v1/verification-requests/{id}/respond` [Authorized User]
   - Body: `{ "approved": true }`
+- `GET /api/v1/events/stream` [Authorized, SSE]
+  - Real-time Server-Sent Events stream (`CONSENT_REQUEST_CREATED`, `CONSENT_REQUEST_RESPONDED`, `AMENDMENT_STATUS_CHANGED`). Supports `?token=<JWT>` for browser `EventSource` and optional `?topic=<id>`.
 
-### 6. Administration
-- `GET /api/v1/admin/identities` [System Admin]
-  - Paginated identity list.
-- `POST /api/v1/admin/identities/{id}/status` [System Admin]
-  - Body: `{ "status": "SUSPENDED" }`
-- `GET /api/v1/admin/duplicates` [System Admin]
-  - List flagged suspicious duplicate records (including biometric facial embedding matches).
-- `POST /api/v1/admin/duplicates/{id}/resolve` [System Admin]
-  - Body: `{ "status": "RESOLVED_FALSE_POSITIVE" }`
-- `GET /api/v1/admin/audit` [System Admin]
-  - Immutable audit event log stream.
+### 6. Supporting Documents & Identity Amendments
+- `POST /api/v1/identities/me/documents` [Authorized User]
+  - Accepts `multipart/form-data` (`file`, `document_type`) or JSON (`document_type`, `document_name`, `mime_type`, base64 `file_content`). Max 10 MB; allowed MIME types: `application/pdf`, `image/png`, `image/jpeg`, `image/webp`. Computes SHA-256 checksum.
+- `GET /api/v1/identities/me/documents` [Authorized User]
+  - Lists uploaded KYC documents metadata (checksums, sizes, statuses) for the authenticated identity.
+- `POST /api/v1/identities/me/amendments` [Authorized User]
+  - Body: `{ "requested_changes": { "legal_name": "...", "city": "..." }, "justification": "...", "document_ids": ["..."] }`
+  - Creates a `PENDING_REVIEW` amendment request with before-value snapshot and verified ownership check on attached `document_ids`.
+- `GET /api/v1/identities/me/amendments` [Authorized User]
+  - Lists amendment requests and attached document metadata for the authenticated identity.
+
+### 7. Administration (`SYSTEM_ADMIN` Required)
+- `GET /api/v1/admin/identities` — Paginated identity list (`limit`, `offset`).
+- `POST /api/v1/admin/identities/{id}/status` — Update identity status (`ACTIVE`, `SUSPENDED`, `REVOKED`, `DECEASED`).
+- `GET /api/v1/admin/duplicates` — List pending flagged suspicious duplicate records (demographic + biometric facial matches).
+- `POST /api/v1/admin/duplicates/{id}/resolve` — Body: `{ "status": "RESOLVED_FALSE_POSITIVE" | "RESOLVED_DUPLICATE" }`.
+- `GET /api/v1/admin/audit` — Paginated immutable audit event log (`limit`, `offset`, optional `actor_id`, `resource_id`).
+- `GET /api/v1/admin/amendments` — Paginated identity amendment review queue (`limit`, `offset`).
+- `POST /api/v1/admin/amendments/{id}/review` — Body: `{ "approved": true | false, "rejection_reason": "..." }`.

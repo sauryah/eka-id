@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,8 @@ var (
 	ErrInvalidCredentials = errors.New("invalid email or password")
 	ErrUserAlreadyExists  = errors.New("user already registered with this email")
 	ErrInvalidOTP         = errors.New("invalid or expired verification code")
+	ErrAccountInactive    = errors.New("account is suspended or inactive")
+	ErrValidationFailed   = errors.New("validation failed")
 )
 
 type JWTClaims struct {
@@ -38,16 +41,17 @@ type OTPEntry struct {
 }
 
 type AuthService struct {
-	userRepo  repository.UserRepository
-	identSvc  *IdentityService
-	profRepo  repository.ProfileRepository
-	dedupSvc  *DeduplicationService
-	auditSvc  *AuditService
-	jwtSecret []byte
-	otpStore  map[string]*OTPEntry
-	otpMu     sync.RWMutex
-	devMode   bool
-	mockOTP   string
+	userRepo           repository.UserRepository
+	identSvc           *IdentityService
+	profRepo           repository.ProfileRepository
+	dedupSvc           *DeduplicationService
+	auditSvc           *AuditService
+	jwtSecret          []byte
+	jwtExpirationHours int
+	otpStore           map[string]*OTPEntry
+	otpMu              sync.RWMutex
+	devMode            bool
+	mockOTP            string
 }
 
 func NewAuthService(
@@ -59,13 +63,21 @@ func NewAuthService(
 	jwtSecret string,
 ) *AuthService {
 	return &AuthService{
-		userRepo:  userRepo,
-		identSvc:  identSvc,
-		profRepo:  profRepo,
-		dedupSvc:  dedupSvc,
-		auditSvc:  auditSvc,
-		jwtSecret: []byte(jwtSecret),
-		otpStore:  make(map[string]*OTPEntry),
+		userRepo:           userRepo,
+		identSvc:           identSvc,
+		profRepo:           profRepo,
+		dedupSvc:           dedupSvc,
+		auditSvc:           auditSvc,
+		jwtSecret:          []byte(jwtSecret),
+		jwtExpirationHours: 24,
+		otpStore:           make(map[string]*OTPEntry),
+	}
+}
+
+// SetJWTExpiration configures JWT token lifetime in hours
+func (s *AuthService) SetJWTExpiration(hours int) {
+	if hours > 0 {
+		s.jwtExpirationHours = hours
 	}
 }
 
@@ -77,29 +89,51 @@ func (s *AuthService) SetDevMockOTP(enabled bool, mockCode string) {
 	s.mockOTP = mockCode
 }
 
+// IsDevMockOTPEnabled reports whether mock OTP dev mode is active
+func (s *AuthService) IsDevMockOTPEnabled() bool {
+	s.otpMu.RLock()
+	defer s.otpMu.RUnlock()
+	return s.devMode && s.mockOTP != ""
+}
+
+func (s *AuthService) pruneExpiredOTPsLocked(now time.Time) {
+	for k, v := range s.otpStore {
+		if now.After(v.ExpiresAt) {
+			delete(s.otpStore, k)
+		}
+	}
+}
+
 func (s *AuthService) RequestOTP(ctx context.Context, target string) (string, error) {
 	cleanTarget := strings.TrimSpace(strings.ToLower(target))
 	if cleanTarget == "" {
 		return "", errors.New("target is required")
 	}
 
+	s.otpMu.RLock()
+	devEnabled := s.devMode && s.mockOTP != ""
+	mockCode := s.mockOTP
+	s.otpMu.RUnlock()
+
 	var otp string
-	if s.devMode && s.mockOTP != "" {
-		otp = s.mockOTP
+	if devEnabled {
+		otp = mockCode
 	} else {
 		// Generate cryptographically secure 6-digit random code
 		b := make([]byte, 4)
 		if _, err := rand.Read(b); err != nil {
 			return "", fmt.Errorf("failed to generate secure random otp: %w", err)
 		}
-		val := (uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]))%900000 + 100000
+		val := (uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]))%900000 + 100000
 		otp = fmt.Sprintf("%06d", val)
 	}
 
+	now := time.Now()
 	s.otpMu.Lock()
+	s.pruneExpiredOTPsLocked(now)
 	s.otpStore[cleanTarget] = &OTPEntry{
 		Code:      otp,
-		ExpiresAt: time.Now().Add(5 * time.Minute),
+		ExpiresAt: now.Add(5 * time.Minute),
 		Attempts:  0,
 	}
 	s.otpMu.Unlock()
@@ -114,32 +148,30 @@ func (s *AuthService) VerifyOTP(ctx context.Context, target, code string) bool {
 		return false
 	}
 
+	now := time.Now()
 	s.otpMu.Lock()
 	defer s.otpMu.Unlock()
 
 	entry, exists := s.otpStore[cleanTarget]
 	if !exists {
-		// If in dev mode with mock OTP enabled and mock code matches
 		if s.devMode && s.mockOTP != "" && cleanCode == s.mockOTP {
 			return true
 		}
 		return false
 	}
 
-	// Check expiration (5 minutes TTL)
-	if time.Now().After(entry.ExpiresAt) {
+	if now.After(entry.ExpiresAt) {
 		delete(s.otpStore, cleanTarget)
 		return false
 	}
 
-	// Check maximum attempts (brute force mitigation: 5 attempts max)
 	if entry.Attempts >= 5 {
 		delete(s.otpStore, cleanTarget)
 		return false
 	}
 
 	if entry.Code == cleanCode {
-		delete(s.otpStore, cleanTarget) // Single-use consumption!
+		delete(s.otpStore, cleanTarget)
 		return true
 	}
 
@@ -171,9 +203,35 @@ type AuthResult struct {
 	Profile  *domain.Profile  `json:"profile"`
 }
 
+func validateRegistrationInput(input RegistrationInput) error {
+	cleanEmail := strings.TrimSpace(input.Email)
+	if _, err := mail.ParseAddress(cleanEmail); err != nil {
+		return fmt.Errorf("%w: invalid email address", ErrValidationFailed)
+	}
+	if len(input.Password) < 8 || len(input.Password) > 128 {
+		return fmt.Errorf("%w: password must be between 8 and 128 characters", ErrValidationFailed)
+	}
+	if strings.TrimSpace(input.LegalName) == "" || len(strings.TrimSpace(input.LegalName)) > 150 {
+		return fmt.Errorf("%w: legal_name must be between 1 and 150 characters", ErrValidationFailed)
+	}
+	dob := strings.TrimSpace(input.DateOfBirth)
+	parsedDOB, err := time.Parse("2006-01-02", dob)
+	if err != nil {
+		return fmt.Errorf("%w: date_of_birth must be in YYYY-MM-DD format", ErrValidationFailed)
+	}
+	if parsedDOB.After(time.Now().UTC()) {
+		return fmt.Errorf("%w: date_of_birth cannot be in the future", ErrValidationFailed)
+	}
+	return nil
+}
+
 func (s *AuthService) Register(ctx context.Context, input RegistrationInput, ip, ua, reqID string) (*AuthResult, error) {
+	if err := validateRegistrationInput(input); err != nil {
+		return nil, err
+	}
+
 	cleanEmail := strings.TrimSpace(strings.ToLower(input.Email))
-	
+
 	if !s.VerifyOTP(ctx, cleanEmail, input.OTPCode) {
 		return nil, ErrInvalidOTP
 	}
@@ -188,16 +246,17 @@ func (s *AuthService) Register(ctx context.Context, input RegistrationInput, ip,
 		return nil, fmt.Errorf("failed to hash password: %w", err)
 	}
 
+	now := time.Now().UTC()
 	userID := uuid.New()
 	user := &domain.User{
 		ID:           userID,
 		Email:        cleanEmail,
-		Phone:        input.Phone,
+		Phone:        strings.TrimSpace(input.Phone),
 		PasswordHash: string(hashedPassword),
 		Role:         domain.RoleUser,
 		Status:       domain.IdentityStatusActive,
-		CreatedAt:    time.Now().UTC(),
-		UpdatedAt:    time.Now().UTC(),
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 
 	if err := s.userRepo.Create(ctx, user); err != nil {
@@ -209,8 +268,7 @@ func (s *AuthService) Register(ctx context.Context, input RegistrationInput, ip,
 		return nil, err
 	}
 
-	now := time.Now().UTC()
-	country := input.Country
+	country := strings.TrimSpace(input.Country)
 	if country == "" {
 		country = "India"
 	}
@@ -218,14 +276,14 @@ func (s *AuthService) Register(ctx context.Context, input RegistrationInput, ip,
 		IdentityID:      identity.ID,
 		LegalName:       strings.TrimSpace(input.LegalName),
 		DateOfBirth:     strings.TrimSpace(input.DateOfBirth),
-		Gender:          input.Gender,
-		ProfilePhotoURL: input.ProfilePhotoURL,
-		Phone:           input.Phone,
+		Gender:          strings.TrimSpace(input.Gender),
+		ProfilePhotoURL: strings.TrimSpace(input.ProfilePhotoURL),
+		Phone:           strings.TrimSpace(input.Phone),
 		Email:           cleanEmail,
-		AddressLine1:    input.AddressLine1,
-		City:            input.City,
-		State:           input.State,
-		PostalCode:      input.PostalCode,
+		AddressLine1:    strings.TrimSpace(input.AddressLine1),
+		City:            strings.TrimSpace(input.City),
+		State:           strings.TrimSpace(input.State),
+		PostalCode:      strings.TrimSpace(input.PostalCode),
 		Country:         country,
 		Metadata:        input.Metadata,
 		CreatedAt:       now,
@@ -266,6 +324,13 @@ func (s *AuthService) Login(ctx context.Context, email, password, ip, ua, reqID 
 			"reason": "user not found",
 		})
 		return nil, ErrInvalidCredentials
+	}
+
+	if user.Status != domain.IdentityStatusActive {
+		_ = s.auditSvc.Record(ctx, &user.ID, "USER", "LOGIN_FAILED", "USER", user.Email, "DENIED", ip, ua, reqID, map[string]interface{}{
+			"reason": "account inactive",
+		})
+		return nil, ErrAccountInactive
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
@@ -311,6 +376,11 @@ func (s *AuthService) generateToken(user *domain.User, identity *domain.Identity
 		ekaID = identity.EkaID
 	}
 
+	expHours := s.jwtExpirationHours
+	if expHours <= 0 {
+		expHours = 24
+	}
+
 	claims := JWTClaims{
 		UserID:     user.ID,
 		Email:      user.Email,
@@ -318,7 +388,7 @@ func (s *AuthService) generateToken(user *domain.User, identity *domain.Identity
 		IdentityID: identID,
 		EkaID:      ekaID,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Duration(expHours) * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 			Issuer:    "eka-id-platform",
 		},

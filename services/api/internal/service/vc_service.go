@@ -20,10 +20,10 @@ import (
 )
 
 var (
-	ErrInvalidDIDFormat       = errors.New("invalid DID format: must follow did:eka:<eka_id> or did:eka:org:<slug>")
-	ErrDIDNotFound            = errors.New("DID entity not found")
-	ErrInvalidW3CProof        = errors.New("invalid or tampered W3C cryptographic proof")
-	ErrW3CCredentialExpired   = errors.New("W3C verifiable credential has expired")
+	ErrInvalidDIDFormat     = errors.New("invalid DID format: must follow did:eka:<eka_id> or did:eka:org:<slug>")
+	ErrDIDNotFound          = errors.New("DID entity not found")
+	ErrInvalidW3CProof      = errors.New("invalid or tampered W3C cryptographic proof")
+	ErrW3CCredentialExpired = errors.New("W3C verifiable credential has expired")
 )
 
 type VCService struct {
@@ -170,6 +170,23 @@ func (s *VCService) ResolveDID(ctx context.Context, didURI string) (*vc.DIDDocum
 	return nil, ErrInvalidDIDFormat
 }
 
+func (s *VCService) resolveIssuerDID(ctx context.Context, issuerName string) string {
+	if issuerName == "" {
+		return "did:eka:issuer:platform"
+	}
+	if s.orgRepo != nil {
+		if orgs, err := s.orgRepo.List(ctx); err == nil {
+			for _, org := range orgs {
+				if strings.EqualFold(org.Name, issuerName) {
+					return fmt.Sprintf("did:eka:org:%s", org.Slug)
+				}
+			}
+		}
+	}
+	slug := strings.ToLower(strings.ReplaceAll(issuerName, " ", "-"))
+	return fmt.Sprintf("did:eka:org:%s", slug)
+}
+
 // MintVerifiableCredential creates a signed W3C Verifiable Credential from a domain Credential
 func (s *VCService) MintVerifiableCredential(ctx context.Context, cred *domain.Credential, identity *domain.Identity, profile *domain.Profile) (*vc.VerifiableCredential, error) {
 	if cred == nil || identity == nil {
@@ -177,11 +194,7 @@ func (s *VCService) MintVerifiableCredential(ctx context.Context, cred *domain.C
 	}
 
 	subjectDID := fmt.Sprintf("did:eka:%s", identity.EkaID)
-	issuerDID := "did:eka:issuer:platform"
-	if cred.IssuerName != "" {
-		slug := strings.ToLower(strings.ReplaceAll(cred.IssuerName, " ", "-"))
-		issuerDID = fmt.Sprintf("did:eka:org:%s", slug)
-	}
+	issuerDID := s.resolveIssuerDID(ctx, cred.IssuerName)
 
 	claims := map[string]interface{}{
 		"credentialType":     cred.Type,
@@ -211,7 +224,7 @@ func (s *VCService) MintVerifiableCredential(ctx context.Context, cred *domain.C
 			ID:   issuerDID,
 			Name: cred.IssuerName,
 		},
-		IssuanceDate:   cred.IssuedAt,
+		IssuanceDate:   cred.IssuedAt.UTC(),
 		ExpirationDate: cred.ExpiresAt,
 		CredentialSubject: vc.CredentialSubject{
 			ID:     subjectDID,
@@ -219,8 +232,7 @@ func (s *VCService) MintVerifiableCredential(ctx context.Context, cred *domain.C
 		},
 	}
 
-	// Generate Cryptographic Proof
-	proof, err := s.generateProof(verifiableCred, issuerDID, now)
+	proof, err := s.generateProof(verifiableCred, "did:eka:issuer:platform", now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate proof: %w", err)
 	}
@@ -277,8 +289,7 @@ func (s *VCService) MintVerifiablePresentation(ctx context.Context, ekaID string
 		VerifiableCredential: []vc.VerifiableCredential{attestationVC},
 	}
 
-	// Sign presentation envelope
-	presProof, err := s.generateProof(pres, subjectDID, now)
+	presProof, err := s.generateProof(pres, "did:eka:issuer:platform", now)
 	if err == nil {
 		pres.Proof = presProof
 	}
@@ -292,20 +303,17 @@ func (s *VCService) VerifyW3CCredential(ctx context.Context, cred *vc.Verifiable
 		return false, "Missing proof", ErrInvalidW3CProof
 	}
 
-	// 1. Expiration check
 	if cred.ExpirationDate != nil && time.Now().UTC().After(*cred.ExpirationDate) {
 		return false, "Credential expired", ErrW3CCredentialExpired
 	}
 
-	// 2. Compute canonical payload
 	payloadBytes := s.computeCanonicalPayload(cred, cred.Proof.Created)
 
-	// 3. Try Ed25519 Asymmetric Verification first
 	if crypto.VerifyEd25519(s.platformPubKey, payloadBytes, cred.Proof.ProofValue) {
 		return true, "VALID", nil
 	}
 
-	// 4. Fallback to HMAC verification for legacy credentials
+	// Fallback to HMAC verification for legacy credentials
 	mac := hmac.New(sha256.New, s.jwtSecret)
 	mac.Write(payloadBytes)
 	legacyExpected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
@@ -316,14 +324,15 @@ func (s *VCService) VerifyW3CCredential(ctx context.Context, cred *vc.Verifiable
 	return false, "Cryptographic proof mismatch", ErrInvalidW3CProof
 }
 
-func (s *VCService) generateProof(target interface{}, issuerDID string, timestamp time.Time) (*vc.Proof, error) {
-	payloadBytes := s.computeCanonicalPayload(target, timestamp)
+func (s *VCService) generateProof(target interface{}, signerDID string, timestamp time.Time) (*vc.Proof, error) {
+	utcTime := timestamp.UTC()
+	payloadBytes := s.computeCanonicalPayload(target, utcTime)
 	proofVal := crypto.SignEd25519(s.platformPrivKey, payloadBytes)
 
 	return &vc.Proof{
 		Type:               vc.TypeEd25519Signature2020,
-		Created:            timestamp,
-		VerificationMethod: fmt.Sprintf("%s#key-1", issuerDID),
+		Created:            utcTime,
+		VerificationMethod: fmt.Sprintf("%s#key-1", signerDID),
 		ProofPurpose:       "assertionMethod",
 		ProofValue:         proofVal,
 	}, nil
@@ -335,6 +344,7 @@ func (s *VCService) computeCanonicalPayload(target interface{}, timestamp time.T
 	case *vc.VerifiableCredential:
 		copyVC := *v
 		copyVC.Proof = nil
+		copyVC.IssuanceDate = copyVC.IssuanceDate.UTC()
 		rawData, _ = json.Marshal(copyVC)
 	case *vc.VerifiablePresentation:
 		copyVP := *v
@@ -343,6 +353,7 @@ func (s *VCService) computeCanonicalPayload(target interface{}, timestamp time.T
 	case vc.VerifiableCredential:
 		copyVC := v
 		copyVC.Proof = nil
+		copyVC.IssuanceDate = copyVC.IssuanceDate.UTC()
 		rawData, _ = json.Marshal(copyVC)
 	default:
 		rawData, _ = json.Marshal(target)
@@ -350,6 +361,6 @@ func (s *VCService) computeCanonicalPayload(target interface{}, timestamp time.T
 
 	var combined []byte
 	combined = append(combined, rawData...)
-	combined = append(combined, []byte(timestamp.Format(time.RFC3339Nano))...)
+	combined = append(combined, []byte(timestamp.UTC().Format(time.RFC3339Nano))...)
 	return combined
 }

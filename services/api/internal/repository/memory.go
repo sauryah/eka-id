@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 type MemoryStore struct {
 	mu            *sync.RWMutex
+	saveMu        sync.Mutex
 	filePath      string
 	Users         *MemoryUserRepo
 	Identities    *MemoryIdentityRepo
@@ -102,6 +104,30 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+func paginateSlice[T any](items []T, limit, offset int) ([]T, int) {
+	total := len(items)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return []T{}, total
+	}
+	if limit <= 0 {
+		limit = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return items[offset:end], total
+}
+
+func triggerSave(hook func()) {
+	if hook != nil {
+		hook()
+	}
+}
+
 // User Repo
 type MemoryUserRepo struct {
 	mu           *sync.RWMutex
@@ -119,9 +145,7 @@ func (r *MemoryUserRepo) Create(ctx context.Context, u *domain.User) error {
 	r.users[u.ID] = u
 	r.usersByEmail[strings.ToLower(u.Email)] = u
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -145,12 +169,14 @@ func (r *MemoryUserRepo) GetByEmail(ctx context.Context, email string) (*domain.
 
 func (r *MemoryUserRepo) Update(ctx context.Context, user *domain.User) error {
 	r.mu.Lock()
+	if _, exists := r.users[user.ID]; !exists {
+		r.mu.Unlock()
+		return ErrNotFound
+	}
 	r.users[user.ID] = user
 	r.usersByEmail[strings.ToLower(user.Email)] = user
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -173,9 +199,7 @@ func (r *MemoryIdentityRepo) Create(ctx context.Context, ident *domain.Identity)
 	r.identitiesByEkaID[ident.EkaID] = ident
 	r.identitiesByUserID[ident.UserID] = ident
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -209,19 +233,15 @@ func (r *MemoryIdentityRepo) GetByUserID(ctx context.Context, userID uuid.UUID) 
 func (r *MemoryIdentityRepo) List(ctx context.Context, limit, offset int) ([]*domain.Identity, int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var all []*domain.Identity
+	all := make([]*domain.Identity, 0, len(r.identities))
 	for _, ident := range r.identities {
 		all = append(all, ident)
 	}
-	total := len(all)
-	if offset >= total {
-		return []*domain.Identity{}, total, nil
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	return all[offset:end], total, nil
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].CreatedAt.After(all[j].CreatedAt)
+	})
+	page, total := paginateSlice(all, limit, offset)
+	return page, total, nil
 }
 
 func (r *MemoryIdentityRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
@@ -230,9 +250,7 @@ func (r *MemoryIdentityRepo) UpdateStatus(ctx context.Context, id uuid.UUID, sta
 		ident.Status = status
 		ident.UpdatedAt = time.Now().UTC()
 		r.mu.Unlock()
-		if r.saveHook != nil {
-			go r.saveHook()
-		}
+		triggerSave(r.saveHook)
 		return nil
 	}
 	r.mu.Unlock()
@@ -246,9 +264,7 @@ func (r *MemoryIdentityRepo) UpdateVerificationLevel(ctx context.Context, id uui
 		ident.VerifiedAt = verifiedAt
 		ident.UpdatedAt = time.Now().UTC()
 		r.mu.Unlock()
-		if r.saveHook != nil {
-			go r.saveHook()
-		}
+		triggerSave(r.saveHook)
 		return nil
 	}
 	r.mu.Unlock()
@@ -266,9 +282,7 @@ func (r *MemoryProfileRepo) Create(ctx context.Context, p *domain.Profile) error
 	r.mu.Lock()
 	r.profiles[p.IdentityID] = p
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -323,24 +337,29 @@ func (r *MemoryProfileRepo) FindPotentialDuplicates(ctx context.Context, legalNa
 
 func (r *MemoryProfileRepo) Update(ctx context.Context, p *domain.Profile) error {
 	r.mu.Lock()
+	if _, exists := r.profiles[p.IdentityID]; !exists {
+		r.mu.Unlock()
+		return ErrNotFound
+	}
+	p.UpdatedAt = time.Now().UTC()
 	r.profiles[p.IdentityID] = p
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
 // Organization Repo
 type MemoryOrganizationRepo struct {
-	mu   *sync.RWMutex
-	orgs map[uuid.UUID]*domain.Organization
+	mu       *sync.RWMutex
+	orgs     map[uuid.UUID]*domain.Organization
+	saveHook func()
 }
 
 func (r *MemoryOrganizationRepo) Create(ctx context.Context, org *domain.Organization) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.orgs[org.ID] = org
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -367,23 +386,28 @@ func (r *MemoryOrganizationRepo) GetBySlug(ctx context.Context, slug string) (*d
 func (r *MemoryOrganizationRepo) List(ctx context.Context) ([]*domain.Organization, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var list []*domain.Organization
+	list := make([]*domain.Organization, 0, len(r.orgs))
 	for _, o := range r.orgs {
 		list = append(list, o)
 	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].Name < list[j].Name
+	})
 	return list, nil
 }
 
 // QR Repo
 type MemoryQRRepo struct {
-	mu     *sync.RWMutex
-	tokens map[string]*domain.QRToken
+	mu       *sync.RWMutex
+	tokens   map[string]*domain.QRToken
+	saveHook func()
 }
 
 func (r *MemoryQRRepo) CreateToken(ctx context.Context, qr *domain.QRToken) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.tokens[qr.Token] = qr
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -398,25 +422,29 @@ func (r *MemoryQRRepo) GetToken(ctx context.Context, token string) (*domain.QRTo
 
 func (r *MemoryQRRepo) MarkTokenUsed(ctx context.Context, token string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if qr, exists := r.tokens[token]; exists {
 		qr.IsUsed = true
+		r.mu.Unlock()
+		triggerSave(r.saveHook)
 		return nil
 	}
+	r.mu.Unlock()
 	return ErrNotFound
 }
 
 // Verification Repo
 type MemoryVerificationRepo struct {
-	mu      *sync.RWMutex
-	reqs    map[uuid.UUID]*domain.VerificationRequest
-	results map[uuid.UUID]*domain.VerificationResult
+	mu       *sync.RWMutex
+	reqs     map[uuid.UUID]*domain.VerificationRequest
+	results  map[uuid.UUID]*domain.VerificationResult
+	saveHook func()
 }
 
 func (r *MemoryVerificationRepo) CreateRequest(ctx context.Context, req *domain.VerificationRequest) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.reqs[req.ID] = req
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -438,6 +466,9 @@ func (r *MemoryVerificationRepo) ListRequestsByIdentity(ctx context.Context, ide
 			list = append(list, req)
 		}
 	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
 	return list, nil
 }
 
@@ -450,24 +481,30 @@ func (r *MemoryVerificationRepo) ListRequestsByOrg(ctx context.Context, orgID uu
 			list = append(list, req)
 		}
 	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
 	return list, nil
 }
 
 func (r *MemoryVerificationRepo) UpdateRequestStatus(ctx context.Context, id uuid.UUID, status string, approvedAt *time.Time) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if req, exists := r.reqs[id]; exists {
 		req.Status = status
 		req.ApprovedAt = approvedAt
+		r.mu.Unlock()
+		triggerSave(r.saveHook)
 		return nil
 	}
+	r.mu.Unlock()
 	return ErrNotFound
 }
 
 func (r *MemoryVerificationRepo) CreateResult(ctx context.Context, res *domain.VerificationResult) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.results[res.ID] = res
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -493,16 +530,17 @@ func (r *MemoryCredentialRepo) Create(ctx context.Context, c *domain.Credential)
 	r.mu.Lock()
 	r.credentials[c.IdentityID] = append(r.credentials[c.IdentityID], c)
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
 func (r *MemoryCredentialRepo) ListByIdentityID(ctx context.Context, identityID uuid.UUID) ([]*domain.Credential, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.credentials[identityID], nil
+	src := r.credentials[identityID]
+	out := make([]*domain.Credential, len(src))
+	copy(out, src)
+	return out, nil
 }
 
 func (r *MemoryCredentialRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Credential, error) {
@@ -529,9 +567,7 @@ func (r *MemoryAuditRepo) Record(ctx context.Context, ev *domain.AuditEvent) err
 	r.mu.Lock()
 	*r.events = append([]*domain.AuditEvent{ev}, *r.events...)
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -548,15 +584,8 @@ func (r *MemoryAuditRepo) List(ctx context.Context, limit, offset int, actorID *
 		}
 		filtered = append(filtered, ev)
 	}
-	total := len(filtered)
-	if offset >= total {
-		return []*domain.AuditEvent{}, total, nil
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	return filtered[offset:end], total, nil
+	page, total := paginateSlice(filtered, limit, offset)
+	return page, total, nil
 }
 
 // Duplicate Repo
@@ -570,9 +599,7 @@ func (r *MemoryDuplicateRepo) CreateFlag(ctx context.Context, flag *domain.Dupli
 	r.mu.Lock()
 	r.flags[flag.ID] = flag
 	r.mu.Unlock()
-	if r.saveHook != nil {
-		go r.saveHook()
-	}
+	triggerSave(r.saveHook)
 	return nil
 }
 
@@ -585,6 +612,9 @@ func (r *MemoryDuplicateRepo) ListPending(ctx context.Context) ([]*domain.Duplic
 			list = append(list, f)
 		}
 	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
 	return list, nil
 }
 
@@ -596,13 +626,151 @@ func (r *MemoryDuplicateRepo) ResolveFlag(ctx context.Context, id uuid.UUID, sta
 		now := time.Now().UTC()
 		f.ReviewedAt = &now
 		r.mu.Unlock()
-		if r.saveHook != nil {
-			go r.saveHook()
-		}
+		triggerSave(r.saveHook)
 		return nil
 	}
 	r.mu.Unlock()
 	return ErrNotFound
+}
+
+// Document Repo
+type MemoryDocumentRepo struct {
+	mu        *sync.RWMutex
+	documents map[uuid.UUID]*domain.IdentityDocument
+	saveHook  func()
+}
+
+func (r *MemoryDocumentRepo) Create(ctx context.Context, doc *domain.IdentityDocument) error {
+	r.mu.Lock()
+	r.documents[doc.ID] = doc
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
+	return nil
+}
+
+func (r *MemoryDocumentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.IdentityDocument, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	doc, ok := r.documents[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return doc, nil
+}
+
+func (r *MemoryDocumentRepo) ListByIdentityID(ctx context.Context, identityID uuid.UUID) ([]*domain.IdentityDocument, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var list []*domain.IdentityDocument
+	for _, doc := range r.documents {
+		if doc.IdentityID == identityID {
+			list = append(list, doc)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+	return list, nil
+}
+
+func (r *MemoryDocumentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
+	r.mu.Lock()
+	doc, ok := r.documents[id]
+	if !ok {
+		r.mu.Unlock()
+		return ErrNotFound
+	}
+	doc.Status = status
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
+	return nil
+}
+
+// Amendment Repo
+type MemoryAmendmentRepo struct {
+	mu         *sync.RWMutex
+	amendments map[uuid.UUID]*domain.AmendmentRequest
+	saveHook   func()
+}
+
+func (r *MemoryAmendmentRepo) Create(ctx context.Context, req *domain.AmendmentRequest) error {
+	r.mu.Lock()
+	r.amendments[req.ID] = req
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
+	return nil
+}
+
+func (r *MemoryAmendmentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.AmendmentRequest, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	req, ok := r.amendments[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return req, nil
+}
+
+func (r *MemoryAmendmentRepo) ListByIdentityID(ctx context.Context, identityID uuid.UUID) ([]*domain.AmendmentRequest, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var list []*domain.AmendmentRequest
+	for _, req := range r.amendments {
+		if req.IdentityID == identityID {
+			list = append(list, req)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+	return list, nil
+}
+
+func (r *MemoryAmendmentRepo) ListPending(ctx context.Context) ([]*domain.AmendmentRequest, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var list []*domain.AmendmentRequest
+	for _, req := range r.amendments {
+		if req.Status == domain.AmendmentStatusPending {
+			list = append(list, req)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+	return list, nil
+}
+
+func (r *MemoryAmendmentRepo) ListAll(ctx context.Context, limit, offset int) ([]*domain.AmendmentRequest, int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	all := make([]*domain.AmendmentRequest, 0, len(r.amendments))
+	for _, req := range r.amendments {
+		all = append(all, req)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].CreatedAt.After(all[j].CreatedAt)
+	})
+	page, total := paginateSlice(all, limit, offset)
+	return page, total, nil
+}
+
+func (r *MemoryAmendmentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string, reviewerID *uuid.UUID, rejectionReason string) error {
+	r.mu.Lock()
+	req, ok := r.amendments[id]
+	if !ok {
+		r.mu.Unlock()
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	req.Status = status
+	req.ReviewedBy = reviewerID
+	req.ReviewedAt = &now
+	req.RejectionReason = rejectionReason
+	req.UpdatedAt = now
+	r.mu.Unlock()
+	triggerSave(r.saveHook)
+	return nil
 }
 
 // -------------------------------------------------------------
@@ -632,13 +800,18 @@ type PersistedOrganization struct {
 }
 
 type PersistedState struct {
-	Users          []*PersistedUser          `json:"users"`
-	Identities     []*domain.Identity        `json:"identities"`
-	Profiles       []*domain.Profile         `json:"profiles"`
-	Organizations  []*PersistedOrganization  `json:"organizations"`
-	Credentials    []*domain.Credential      `json:"credentials"`
-	DuplicateFlags []*domain.DuplicateFlag   `json:"duplicate_flags"`
-	AuditEvents    []*domain.AuditEvent      `json:"audit_events"`
+	Users                []*PersistedUser              `json:"users"`
+	Identities           []*domain.Identity            `json:"identities"`
+	Profiles             []*domain.Profile             `json:"profiles"`
+	Organizations        []*PersistedOrganization      `json:"organizations"`
+	VerificationRequests []*domain.VerificationRequest `json:"verification_requests,omitempty"`
+	VerificationResults  []*domain.VerificationResult  `json:"verification_results,omitempty"`
+	QRTokens             []*domain.QRToken             `json:"qr_tokens,omitempty"`
+	Credentials          []*domain.Credential          `json:"credentials"`
+	DuplicateFlags       []*domain.DuplicateFlag       `json:"duplicate_flags"`
+	AuditEvents          []*domain.AuditEvent          `json:"audit_events"`
+	Documents            []*domain.IdentityDocument    `json:"documents,omitempty"`
+	Amendments           []*domain.AmendmentRequest    `json:"amendments,omitempty"`
 }
 
 func (m *MemoryStore) SetPersistenceFile(path string) {
@@ -649,26 +822,37 @@ func (m *MemoryStore) SetPersistenceFile(path string) {
 	m.Users.saveHook = hook
 	m.Identities.saveHook = hook
 	m.Profiles.saveHook = hook
+	m.Organizations.saveHook = hook
+	m.Verification.saveHook = hook
+	m.QR.saveHook = hook
 	m.Credentials.saveHook = hook
 	m.Duplicates.saveHook = hook
 	m.Audit.saveHook = hook
+	m.Documents.saveHook = hook
+	m.Amendments.saveHook = hook
 }
 
 func (m *MemoryStore) SaveToFile() error {
 	if m.filePath == "" {
 		return nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 
+	m.mu.RLock()
 	state := PersistedState{
-		Users:          make([]*PersistedUser, 0, len(m.Users.users)),
-		Identities:     make([]*domain.Identity, 0, len(m.Identities.identities)),
-		Profiles:       make([]*domain.Profile, 0, len(m.Profiles.profiles)),
-		Organizations:  make([]*PersistedOrganization, 0, len(m.Organizations.orgs)),
-		Credentials:    make([]*domain.Credential, 0),
-		DuplicateFlags: make([]*domain.DuplicateFlag, 0, len(m.Duplicates.flags)),
-		AuditEvents:    make([]*domain.AuditEvent, 0, len(*m.Audit.events)),
+		Users:                make([]*PersistedUser, 0, len(m.Users.users)),
+		Identities:           make([]*domain.Identity, 0, len(m.Identities.identities)),
+		Profiles:             make([]*domain.Profile, 0, len(m.Profiles.profiles)),
+		Organizations:        make([]*PersistedOrganization, 0, len(m.Organizations.orgs)),
+		VerificationRequests: make([]*domain.VerificationRequest, 0, len(m.Verification.reqs)),
+		VerificationResults:  make([]*domain.VerificationResult, 0, len(m.Verification.results)),
+		QRTokens:             make([]*domain.QRToken, 0, len(m.QR.tokens)),
+		Credentials:          make([]*domain.Credential, 0),
+		DuplicateFlags:       make([]*domain.DuplicateFlag, 0, len(m.Duplicates.flags)),
+		AuditEvents:          make([]*domain.AuditEvent, 0, len(*m.Audit.events)),
+		Documents:            make([]*domain.IdentityDocument, 0, len(m.Documents.documents)),
+		Amendments:           make([]*domain.AmendmentRequest, 0, len(m.Amendments.amendments)),
 	}
 
 	for _, u := range m.Users.users {
@@ -701,6 +885,15 @@ func (m *MemoryStore) SaveToFile() error {
 			UpdatedAt:  o.UpdatedAt,
 		})
 	}
+	for _, req := range m.Verification.reqs {
+		state.VerificationRequests = append(state.VerificationRequests, req)
+	}
+	for _, res := range m.Verification.results {
+		state.VerificationResults = append(state.VerificationResults, res)
+	}
+	for _, qr := range m.QR.tokens {
+		state.QRTokens = append(state.QRTokens, qr)
+	}
 	for _, credList := range m.Credentials.credentials {
 		state.Credentials = append(state.Credentials, credList...)
 	}
@@ -708,19 +901,26 @@ func (m *MemoryStore) SaveToFile() error {
 		state.DuplicateFlags = append(state.DuplicateFlags, f)
 	}
 	state.AuditEvents = append(state.AuditEvents, (*m.Audit.events)...)
+	for _, d := range m.Documents.documents {
+		state.Documents = append(state.Documents, d)
+	}
+	for _, a := range m.Amendments.amendments {
+		state.Amendments = append(state.Amendments, a)
+	}
 
 	data, err := json.MarshalIndent(state, "", "  ")
+	m.mu.RUnlock()
 	if err != nil {
 		return err
 	}
 
 	dir := filepath.Dir(m.filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 
 	tmpFile := fmt.Sprintf("%s.tmp.%d", m.filePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+	if err := os.WriteFile(tmpFile, data, 0600); err != nil {
 		return err
 	}
 	return os.Rename(tmpFile, m.filePath)
@@ -743,6 +943,23 @@ func (m *MemoryStore) LoadFromFile(path string) (bool, error) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// Clear existing collections before loading
+	clear(m.Users.users)
+	clear(m.Users.usersByEmail)
+	clear(m.Identities.identities)
+	clear(m.Identities.identitiesByEkaID)
+	clear(m.Identities.identitiesByUserID)
+	clear(m.Profiles.profiles)
+	clear(m.Organizations.orgs)
+	clear(m.Verification.reqs)
+	clear(m.Verification.results)
+	clear(m.QR.tokens)
+	clear(m.Credentials.credentials)
+	clear(m.Duplicates.flags)
+	clear(m.Documents.documents)
+	clear(m.Amendments.amendments)
+	*m.Audit.events = (*m.Audit.events)[:0]
 
 	for _, u := range state.Users {
 		domainUser := &domain.User{
@@ -779,6 +996,15 @@ func (m *MemoryStore) LoadFromFile(path string) (bool, error) {
 		}
 		m.Organizations.orgs[o.ID] = domainOrg
 	}
+	for _, req := range state.VerificationRequests {
+		m.Verification.reqs[req.ID] = req
+	}
+	for _, res := range state.VerificationResults {
+		m.Verification.results[res.ID] = res
+	}
+	for _, qr := range state.QRTokens {
+		m.QR.tokens[qr.Token] = qr
+	}
 	for _, c := range state.Credentials {
 		m.Credentials.credentials[c.IdentityID] = append(m.Credentials.credentials[c.IdentityID], c)
 	}
@@ -786,133 +1012,12 @@ func (m *MemoryStore) LoadFromFile(path string) (bool, error) {
 		m.Duplicates.flags[f.ID] = f
 	}
 	*m.Audit.events = append(*m.Audit.events, state.AuditEvents...)
+	for _, d := range state.Documents {
+		m.Documents.documents[d.ID] = d
+	}
+	for _, a := range state.Amendments {
+		m.Amendments.amendments[a.ID] = a
+	}
 
 	return true, nil
-}
-
-// Document Repo
-type MemoryDocumentRepo struct {
-	mu        *sync.RWMutex
-	documents map[uuid.UUID]*domain.IdentityDocument
-}
-
-func (r *MemoryDocumentRepo) Create(ctx context.Context, doc *domain.IdentityDocument) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.documents[doc.ID] = doc
-	return nil
-}
-
-func (r *MemoryDocumentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.IdentityDocument, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	doc, ok := r.documents[id]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return doc, nil
-}
-
-func (r *MemoryDocumentRepo) ListByIdentityID(ctx context.Context, identityID uuid.UUID) ([]*domain.IdentityDocument, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var list []*domain.IdentityDocument
-	for _, doc := range r.documents {
-		if doc.IdentityID == identityID {
-			list = append(list, doc)
-		}
-	}
-	return list, nil
-}
-
-func (r *MemoryDocumentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	doc, ok := r.documents[id]
-	if !ok {
-		return ErrNotFound
-	}
-	doc.Status = status
-	return nil
-}
-
-// Amendment Repo
-type MemoryAmendmentRepo struct {
-	mu         *sync.RWMutex
-	amendments map[uuid.UUID]*domain.AmendmentRequest
-}
-
-func (r *MemoryAmendmentRepo) Create(ctx context.Context, req *domain.AmendmentRequest) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.amendments[req.ID] = req
-	return nil
-}
-
-func (r *MemoryAmendmentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.AmendmentRequest, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	req, ok := r.amendments[id]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return req, nil
-}
-
-func (r *MemoryAmendmentRepo) ListByIdentityID(ctx context.Context, identityID uuid.UUID) ([]*domain.AmendmentRequest, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var list []*domain.AmendmentRequest
-	for _, req := range r.amendments {
-		if req.IdentityID == identityID {
-			list = append(list, req)
-		}
-	}
-	return list, nil
-}
-
-func (r *MemoryAmendmentRepo) ListPending(ctx context.Context) ([]*domain.AmendmentRequest, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var list []*domain.AmendmentRequest
-	for _, req := range r.amendments {
-		if req.Status == domain.AmendmentStatusPending {
-			list = append(list, req)
-		}
-	}
-	return list, nil
-}
-
-func (r *MemoryAmendmentRepo) ListAll(ctx context.Context, limit, offset int) ([]*domain.AmendmentRequest, int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var all []*domain.AmendmentRequest
-	for _, req := range r.amendments {
-		all = append(all, req)
-	}
-	total := len(all)
-	if offset > total {
-		return []*domain.AmendmentRequest{}, total, nil
-	}
-	end := offset + limit
-	if end > total || limit <= 0 {
-		end = total
-	}
-	return all[offset:end], total, nil
-}
-
-func (r *MemoryAmendmentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string, reviewerID *uuid.UUID, rejectionReason string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	req, ok := r.amendments[id]
-	if !ok {
-		return ErrNotFound
-	}
-	now := time.Now().UTC()
-	req.Status = status
-	req.ReviewedBy = reviewerID
-	req.ReviewedAt = &now
-	req.RejectionReason = rejectionReason
-	req.UpdatedAt = now
-	return nil
 }

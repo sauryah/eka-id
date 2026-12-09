@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,11 +17,45 @@ import (
 	"github.com/sauryah/eka-id/services/api/internal/repository"
 )
 
+const maxDocumentSizeBytes = 10 << 20 // 10 MB
+
 var (
-	ErrAmendmentNotFound = errors.New("amendment request not found")
-	ErrDocumentNotFound  = errors.New("identity document not found")
-	ErrInvalidChanges    = errors.New("no valid profile attributes provided for amendment")
+	ErrAmendmentNotFound         = errors.New("amendment request not found")
+	ErrAmendmentAlreadyProcessed = errors.New("amendment request has already been reviewed")
+	ErrDocumentNotFound          = errors.New("identity document not found")
+	ErrDocumentForbidden         = errors.New("document does not belong to this identity")
+	ErrInvalidChanges            = errors.New("no valid profile attributes provided for amendment")
+	ErrInvalidDocument           = errors.New("invalid document payload or unsupported file type")
 )
+
+var allowedDocumentTypes = map[string]bool{
+	"PASSPORT":             true,
+	"NATIONAL_ID":          true,
+	"BIRTH_CERTIFICATE":    true,
+	"DRIVING_LICENSE":      true,
+	"UTILITY_BILL":         true,
+	"MARRIAGE_CERTIFICATE": true,
+	"GAZETTE_NOTIFICATION": true,
+	"OTHER":                true,
+}
+
+var allowedMimeTypes = map[string]bool{
+	"application/pdf": true,
+	"image/png":       true,
+	"image/jpeg":      true,
+	"image/webp":      true,
+}
+
+var allowedAmendmentFields = map[string]bool{
+	"legal_name":    true,
+	"date_of_birth": true,
+	"gender":        true,
+	"address_line1": true,
+	"city":          true,
+	"state":         true,
+	"postal_code":   true,
+	"country":       true,
+}
 
 type AmendmentService struct {
 	docRepo   repository.DocumentRepository
@@ -59,25 +95,45 @@ func (s *AmendmentService) UploadDocument(
 	actorID *uuid.UUID,
 ) (*domain.IdentityDocument, error) {
 	if len(data) == 0 {
-		return nil, errors.New("document data cannot be empty")
+		return nil, fmt.Errorf("%w: document data cannot be empty", ErrInvalidDocument)
+	}
+	if len(data) > maxDocumentSizeBytes {
+		return nil, fmt.Errorf("%w: document exceeds 10MB limit", ErrInvalidDocument)
 	}
 
-	// Compute Cryptographic SHA-256 Checksum
-	h := sha256.New()
-	h.Write(data)
-	sha256Hex := hex.EncodeToString(h.Sum(nil))
+	cleanMime := strings.ToLower(strings.TrimSpace(mimeType))
+	if semiIdx := strings.Index(cleanMime, ";"); semiIdx != -1 {
+		cleanMime = strings.TrimSpace(cleanMime[:semiIdx])
+	}
+	if !allowedMimeTypes[cleanMime] {
+		return nil, fmt.Errorf("%w: unsupported MIME type %q (allowed: pdf, png, jpeg, webp)", ErrInvalidDocument, mimeType)
+	}
 
 	cleanType := strings.ToUpper(strings.TrimSpace(docType))
 	if cleanType == "" {
 		cleanType = "OTHER"
 	}
+	if !allowedDocumentTypes[cleanType] {
+		cleanType = "OTHER"
+	}
+
+	safeName := filepath.Base(strings.TrimSpace(docName))
+	if safeName == "" || safeName == "." || safeName == string(filepath.Separator) {
+		safeName = "document"
+	}
+	if len(safeName) > 255 {
+		safeName = safeName[:255]
+	}
+
+	h := sha256.Sum256(data)
+	sha256Hex := hex.EncodeToString(h[:])
 
 	doc := &domain.IdentityDocument{
 		ID:           uuid.New(),
 		IdentityID:   identityID,
 		DocumentType: cleanType,
-		DocumentName: docName,
-		MimeType:     mimeType,
+		DocumentName: safeName,
+		MimeType:     cleanMime,
 		FileSize:     int64(len(data)),
 		SHA256Hash:   sha256Hex,
 		FileContent:  base64.StdEncoding.EncodeToString(data),
@@ -95,12 +151,25 @@ func (s *AmendmentService) UploadDocument(
 		"file_size":     len(data),
 	})
 
-	return doc, nil
+	// Return metadata view without bloated base64 file content
+	out := *doc
+	out.FileContent = ""
+	return &out, nil
 }
 
-// ListDocuments retrieves all uploaded documents for an identity
+// ListDocuments retrieves all uploaded documents for an identity without raw file content bloat
 func (s *AmendmentService) ListDocuments(ctx context.Context, identityID uuid.UUID) ([]*domain.IdentityDocument, error) {
-	return s.docRepo.ListByIdentityID(ctx, identityID)
+	docs, err := s.docRepo.ListByIdentityID(ctx, identityID)
+	if err != nil {
+		return nil, err
+	}
+	sanitized := make([]*domain.IdentityDocument, 0, len(docs))
+	for _, d := range docs {
+		copyDoc := *d
+		copyDoc.FileContent = ""
+		sanitized = append(sanitized, &copyDoc)
+	}
+	return sanitized, nil
 }
 
 // CreateAmendmentRequest registers a formal profile modification request with previous snapshot
@@ -112,7 +181,34 @@ func (s *AmendmentService) CreateAmendmentRequest(
 	docIDs []uuid.UUID,
 	actorID *uuid.UUID,
 ) (*domain.AmendmentRequest, error) {
-	if len(requestedChanges) == 0 {
+	cleanJustification := strings.TrimSpace(justification)
+	if cleanJustification == "" {
+		return nil, errors.New("justification is required")
+	}
+
+	filteredChanges := make(map[string]interface{})
+	for field, val := range requestedChanges {
+		if !allowedAmendmentFields[field] {
+			continue
+		}
+		strVal, ok := val.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: field %s must be a string", ErrInvalidChanges, field)
+		}
+		trimmed := strings.TrimSpace(strVal)
+		if trimmed == "" {
+			continue
+		}
+		if field == "date_of_birth" {
+			parsedDOB, err := time.Parse("2006-01-02", trimmed)
+			if err != nil || parsedDOB.After(time.Now().UTC()) {
+				return nil, fmt.Errorf("%w: date_of_birth must be a valid past YYYY-MM-DD date", ErrInvalidChanges)
+			}
+		}
+		filteredChanges[field] = trimmed
+	}
+
+	if len(filteredChanges) == 0 {
 		return nil, ErrInvalidChanges
 	}
 
@@ -126,9 +222,23 @@ func (s *AmendmentService) CreateAmendmentRequest(
 		return nil, errors.New("identity profile not found")
 	}
 
-	// Capture immutable snapshot of current values for requested attributes
-	currentValues := make(map[string]interface{})
-	for field := range requestedChanges {
+	// Verify ownership of every attached proof document (IDOR mitigation)
+	attachedDocs := make([]*domain.IdentityDocument, 0, len(docIDs))
+	for _, docID := range docIDs {
+		doc, err := s.docRepo.GetByID(ctx, docID)
+		if err != nil || doc == nil {
+			return nil, fmt.Errorf("%w: %s", ErrDocumentNotFound, docID)
+		}
+		if doc.IdentityID != identityID {
+			return nil, ErrDocumentForbidden
+		}
+		docMeta := *doc
+		docMeta.FileContent = ""
+		attachedDocs = append(attachedDocs, &docMeta)
+	}
+
+	currentValues := make(map[string]interface{}, len(filteredChanges))
+	for field := range filteredChanges {
 		switch field {
 		case "legal_name":
 			currentValues["legal_name"] = profile.LegalName
@@ -154,10 +264,11 @@ func (s *AmendmentService) CreateAmendmentRequest(
 		ID:               uuid.New(),
 		IdentityID:       identityID,
 		EkaID:            ident.EkaID,
-		RequestedChanges: requestedChanges,
+		RequestedChanges: filteredChanges,
 		CurrentValues:    currentValues,
-		Justification:    justification,
+		Justification:    cleanJustification,
 		DocumentIDs:      docIDs,
+		Documents:        attachedDocs,
 		Status:           domain.AmendmentStatusPending,
 		CreatedAt:        now,
 		UpdatedAt:        now,
@@ -169,26 +280,73 @@ func (s *AmendmentService) CreateAmendmentRequest(
 
 	_ = s.auditSvc.Record(ctx, actorID, "USER", "AMENDMENT_REQUEST_SUBMITTED", "AMENDMENT_REQUEST", req.ID.String(), "SUCCESS", "", "", "", map[string]interface{}{
 		"eka_id":            ident.EkaID,
-		"requested_changes": requestedChanges,
+		"requested_changes": filteredChanges,
 		"documents_count":   len(docIDs),
 	})
 
 	return req, nil
 }
 
+func (s *AmendmentService) attachDocuments(ctx context.Context, reqs []*domain.AmendmentRequest) {
+	if len(reqs) == 0 || s.docRepo == nil {
+		return
+	}
+	docCache := make(map[uuid.UUID]*domain.IdentityDocument)
+	for _, req := range reqs {
+		if len(req.DocumentIDs) == 0 {
+			continue
+		}
+		docs := make([]*domain.IdentityDocument, 0, len(req.DocumentIDs))
+		for _, docID := range req.DocumentIDs {
+			if cached, ok := docCache[docID]; ok {
+				docs = append(docs, cached)
+				continue
+			}
+			if doc, err := s.docRepo.GetByID(ctx, docID); err == nil && doc != nil {
+				meta := *doc
+				meta.FileContent = ""
+				docCache[docID] = &meta
+				docs = append(docs, &meta)
+			}
+		}
+		req.Documents = docs
+	}
+}
+
 // ListAmendmentsByIdentity retrieves all amendment requests for a user
 func (s *AmendmentService) ListAmendmentsByIdentity(ctx context.Context, identityID uuid.UUID) ([]*domain.AmendmentRequest, error) {
-	return s.amendRepo.ListByIdentityID(ctx, identityID)
+	list, err := s.amendRepo.ListByIdentityID(ctx, identityID)
+	if err != nil {
+		return nil, err
+	}
+	s.attachDocuments(ctx, list)
+	return list, nil
 }
 
 // ListPendingAmendments returns all pending amendment requests for admin review
 func (s *AmendmentService) ListPendingAmendments(ctx context.Context) ([]*domain.AmendmentRequest, error) {
-	return s.amendRepo.ListPending(ctx)
+	list, err := s.amendRepo.ListPending(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.attachDocuments(ctx, list)
+	return list, nil
 }
 
 // ListAllAmendments returns all amendment requests with pagination
 func (s *AmendmentService) ListAllAmendments(ctx context.Context, limit, offset int) ([]*domain.AmendmentRequest, int, error) {
-	return s.amendRepo.ListAll(ctx, limit, offset)
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	list, total, err := s.amendRepo.ListAll(ctx, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.attachDocuments(ctx, list)
+	return list, total, nil
 }
 
 // ReviewAmendment applies or rejects requested profile changes with audit logging and SSE broadcast
@@ -204,6 +362,10 @@ func (s *AmendmentService) ReviewAmendment(
 		return nil, ErrAmendmentNotFound
 	}
 
+	if req.Status != domain.AmendmentStatusPending {
+		return nil, ErrAmendmentAlreadyProcessed
+	}
+
 	ident, _ := s.identRepo.GetByID(ctx, req.IdentityID)
 	ekaID := ""
 	if ident != nil {
@@ -212,103 +374,97 @@ func (s *AmendmentService) ReviewAmendment(
 
 	now := time.Now().UTC()
 	if !approved {
-		if err := s.amendRepo.UpdateStatus(ctx, requestID, domain.AmendmentStatusRejected, &reviewerID, rejectionReason); err != nil {
+		reason := strings.TrimSpace(rejectionReason)
+		if reason == "" {
+			reason = "Supporting proof did not meet verification requirements"
+		}
+		if err := s.amendRepo.UpdateStatus(ctx, requestID, domain.AmendmentStatusRejected, &reviewerID, reason); err != nil {
 			return nil, err
+		}
+
+		for _, docID := range req.DocumentIDs {
+			_ = s.docRepo.UpdateStatus(ctx, docID, "REJECTED")
 		}
 
 		_ = s.auditSvc.Record(ctx, &reviewerID, "ADMIN", "PROFILE_AMENDMENT_REJECTED", "AMENDMENT_REQUEST", requestID.String(), "REJECTED", "", "", "", map[string]interface{}{
 			"identity_id":      req.IdentityID,
-			"rejection_reason": rejectionReason,
+			"rejection_reason": reason,
 		})
 
-		// Notify user via real-time SSE stream
+		payload := map[string]interface{}{
+			"request_id":       requestID,
+			"status":           domain.AmendmentStatusRejected,
+			"rejection_reason": reason,
+			"reviewed_at":      now,
+		}
 		events.GetBroker().Publish(req.IdentityID.String(), events.Event{
-			Type:     events.EventAmendmentStatusChanged,
-			TargetID: req.IdentityID.String(),
-			Payload: map[string]interface{}{
-				"request_id":       requestID,
-				"status":           domain.AmendmentStatusRejected,
-				"rejection_reason": rejectionReason,
-				"reviewed_at":      now,
-			},
+			Type:      events.EventAmendmentStatusChanged,
+			TargetID:  req.IdentityID.String(),
+			Payload:   payload,
 			Timestamp: now,
 		})
 
-		req.Status = domain.AmendmentStatusRejected
-		req.RejectionReason = rejectionReason
-		req.ReviewedBy = &reviewerID
-		req.ReviewedAt = &now
-		return req, nil
+		updated := *req
+		updated.Status = domain.AmendmentStatusRejected
+		updated.RejectionReason = reason
+		updated.ReviewedBy = &reviewerID
+		updated.ReviewedAt = &now
+		s.attachDocuments(ctx, []*domain.AmendmentRequest{&updated})
+		return &updated, nil
 	}
 
-	// Apply requested changes to the profile
 	profile, err := s.profRepo.GetByIdentityID(ctx, req.IdentityID)
 	if err != nil || profile == nil {
 		return nil, errors.New("identity profile not found for applying amendment")
 	}
 
+	updatedProfile := *profile
 	for field, val := range req.RequestedChanges {
 		strVal, _ := val.(string)
+		strVal = strings.TrimSpace(strVal)
+		if strVal == "" {
+			continue
+		}
 		switch field {
 		case "legal_name":
-			if strVal != "" {
-				profile.LegalName = strVal
-			}
+			updatedProfile.LegalName = strVal
 		case "date_of_birth":
-			if strVal != "" {
-				profile.DateOfBirth = strVal
-			}
+			updatedProfile.DateOfBirth = strVal
 		case "gender":
-			if strVal != "" {
-				profile.Gender = strVal
-			}
+			updatedProfile.Gender = strVal
 		case "address_line1":
-			if strVal != "" {
-				profile.AddressLine1 = strVal
-			}
+			updatedProfile.AddressLine1 = strVal
 		case "city":
-			if strVal != "" {
-				profile.City = strVal
-			}
+			updatedProfile.City = strVal
 		case "state":
-			if strVal != "" {
-				profile.State = strVal
-			}
+			updatedProfile.State = strVal
 		case "postal_code":
-			if strVal != "" {
-				profile.PostalCode = strVal
-			}
+			updatedProfile.PostalCode = strVal
 		case "country":
-			if strVal != "" {
-				profile.Country = strVal
-			}
+			updatedProfile.Country = strVal
 		}
 	}
 
-	if err := s.profRepo.Update(ctx, profile); err != nil {
+	if err := s.profRepo.Update(ctx, &updatedProfile); err != nil {
 		return nil, err
 	}
 
-	// Update amendment request status
 	if err := s.amendRepo.UpdateStatus(ctx, requestID, domain.AmendmentStatusApproved, &reviewerID, ""); err != nil {
 		return nil, err
 	}
 
-	// Mark attached proof documents as verified
 	for _, docID := range req.DocumentIDs {
 		_ = s.docRepo.UpdateStatus(ctx, docID, "VERIFIED")
 	}
 
-	// Record immutable audit event with before-and-after diff
 	_ = s.auditSvc.Record(ctx, &reviewerID, "ADMIN", "PROFILE_AMENDMENT_APPROVED", "AMENDMENT_REQUEST", requestID.String(), "SUCCESS", "", "", "", map[string]interface{}{
-		"identity_id":       req.IdentityID,
-		"eka_id":            ekaID,
-		"applied_changes":   req.RequestedChanges,
-		"previous_values":   req.CurrentValues,
-		"verified_docs":     req.DocumentIDs,
+		"identity_id":     req.IdentityID,
+		"eka_id":          ekaID,
+		"applied_changes": req.RequestedChanges,
+		"previous_values": req.CurrentValues,
+		"verified_docs":   req.DocumentIDs,
 	})
 
-	// Broadcast SSE event to user's real-time channels
 	payload := map[string]interface{}{
 		"request_id":      requestID,
 		"identity_id":     req.IdentityID,
@@ -332,8 +488,10 @@ func (s *AmendmentService) ReviewAmendment(
 		})
 	}
 
-	req.Status = domain.AmendmentStatusApproved
-	req.ReviewedBy = &reviewerID
-	req.ReviewedAt = &now
-	return req, nil
+	updated := *req
+	updated.Status = domain.AmendmentStatusApproved
+	updated.ReviewedBy = &reviewerID
+	updated.ReviewedAt = &now
+	s.attachDocuments(ctx, []*domain.AmendmentRequest{&updated})
+	return &updated, nil
 }

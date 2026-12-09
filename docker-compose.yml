@@ -1,43 +1,62 @@
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:latest
     container_name: eka_postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: eka_admin
-      POSTGRES_PASSWORD: eka_secure_dev_pass_2026
-      POSTGRES_DB: eka_id
+      POSTGRES_USER: ${DB_USER:-eka_admin}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-eka_secure_dev_pass_2026}
+      POSTGRES_DB: ${DB_NAME:-eka_id}
     ports:
       - "5434:5432"
     volumes:
-      - eka_pgdata:/var/lib/postgresql/data
-      - ./database/migrations/000001_init_schema.up.sql:/docker-entrypoint-initdb.d/01_schema.sql
-      - ./database/seeds/dev_seeds.sql:/docker-entrypoint-initdb.d/02_seeds.sql
+      - eka_pgdata:/var/lib/postgresql
+      - ./database/migrations/000001_init_schema.up.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./database/seeds/dev_seeds.sql:/docker-entrypoint-initdb.d/02_seeds.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U eka_admin -d eka_id"]
-      interval: 3s
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-eka_admin} -d ${DB_NAME:-eka_id}"]
+      interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:latest
     container_name: eka_redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6380:6379"
     volumes:
       - eka_redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 3s
+      interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
+
+  meilisearch:
+    image: getmeili/meilisearch:latest
+    container_name: eka_meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_ENV: ${MEILI_ENV:-development}
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-eka_meili_dev_master_key_2026_32bytes}
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "7701:7700"
+    volumes:
+      - eka_meilidata:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:7700/health | grep -q available"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   api:
     image: eka_api:latest
     build:
-      context: ./services/api
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/api/Dockerfile
     container_name: eka_api
     restart: unless-stopped
     depends_on:
@@ -45,39 +64,60 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      meilisearch:
+        condition: service_healthy
     environment:
-      ENVIRONMENT: development
+      ENVIRONMENT: ${ENVIRONMENT:-development}
       SERVER_PORT: "8080"
       SERVER_HOST: "0.0.0.0"
       DB_HOST: postgres
       DB_PORT: "5432"
-      DB_USER: eka_admin
-      DB_PASSWORD: eka_secure_dev_pass_2026
-      DB_NAME: eka_id
+      DB_USER: ${DB_USER:-eka_admin}
+      DB_PASSWORD: ${DB_PASSWORD:-eka_secure_dev_pass_2026}
+      DB_NAME: ${DB_NAME:-eka_id}
       DB_SSL_MODE: disable
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      JWT_SECRET: eka_jwt_dev_super_secret_signing_key_32bytes_minimum_length_2026
-      VERIFY_URL_PREFIX: "http://localhost:3000/verify"
-      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000"
+      REDIS_DB: ${REDIS_DB:-0}
+      MEILI_HOST: meilisearch
+      MEILI_PORT: "7700"
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-eka_meili_dev_master_key_2026_32bytes}
+      JWT_SECRET: ${JWT_SECRET:-eka_jwt_dev_super_secret_signing_key_32bytes_minimum_length_2026}
+      JWT_EXPIRATION_HOURS: ${JWT_EXPIRATION_HOURS:-24}
+      VERIFY_URL_PREFIX: ${VERIFY_URL_PREFIX:-http://localhost:3000/verify}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
     ports:
       - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   web:
     image: eka_web:latest
     build:
-      context: ./apps/web
+      context: ./web
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
     container_name: eka_web
     restart: unless-stopped
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     environment:
       - PORT=3000
-      - NEXT_PUBLIC_API_URL=http://localhost:8080
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8080}
     ports:
       - "3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   eka_pgdata:
   eka_redisdata:
+  eka_meilidata:

@@ -211,6 +211,7 @@ type AmendmentRequest struct {
 	CurrentValues    map[string]interface{} `json:"current_values"`    // Snapshot of previous values before change
 	Justification    string                 `json:"justification"`
 	DocumentIDs      []uuid.UUID            `json:"document_ids"`
+	Documents        []*IdentityDocument    `json:"documents,omitempty"`
 	Status           string                 `json:"status"` // PENDING_REVIEW, APPROVED, REJECTED
 	ReviewedBy       *uuid.UUID             `json:"reviewed_by,omitempty"`
 	ReviewedAt       *time.Time             `json:"reviewed_at,omitempty"`

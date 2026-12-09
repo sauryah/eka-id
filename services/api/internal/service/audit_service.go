@@ -18,7 +18,7 @@ func NewAuditService(repo repository.AuditRepository) *AuditService {
 	return &AuditService{repo: repo}
 }
 
-// Record emits an immutable audit record, stripping any sensitive keys
+// Record emits an immutable audit record, stripping any sensitive keys recursively
 func (s *AuditService) Record(
 	ctx context.Context,
 	actorID *uuid.UUID,
@@ -56,7 +56,44 @@ func (s *AuditService) ListEvents(ctx context.Context, limit, offset int, actorI
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	return s.repo.List(ctx, limit, offset, actorID, resourceID)
+}
+
+func isSensitiveKey(key string) bool {
+	lowerKey := strings.ToLower(key)
+	sensitiveKeys := []string{"password", "secret", "token", "otp", "code", "private_key", "pin", "api_key", "authorization"}
+	for _, sens := range sensitiveKeys {
+		if strings.Contains(lowerKey, sens) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeValue(val interface{}) interface{} {
+	switch v := val.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, item := range v {
+			if isSensitiveKey(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = sanitizeValue(item)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			out[i] = sanitizeValue(item)
+		}
+		return out
+	default:
+		return val
+	}
 }
 
 // sanitizeMetadata ensures passwords, tokens, OTPs, or private keys never leak into audit logs
@@ -64,23 +101,6 @@ func (s *AuditService) sanitizeMetadata(meta map[string]interface{}) map[string]
 	if meta == nil {
 		return map[string]interface{}{}
 	}
-	sanitized := make(map[string]interface{}, len(meta))
-	sensitiveKeys := []string{"password", "secret", "token", "otp", "code", "private_key", "pin"}
-
-	for k, v := range meta {
-		lowerKey := strings.ToLower(k)
-		isSensitive := false
-		for _, sens := range sensitiveKeys {
-			if strings.Contains(lowerKey, sens) {
-				isSensitive = true
-				break
-			}
-		}
-		if isSensitive {
-			sanitized[k] = "[REDACTED]"
-		} else {
-			sanitized[k] = v
-		}
-	}
+	sanitized, _ := sanitizeValue(meta).(map[string]interface{})
 	return sanitized
 }

@@ -69,3 +69,60 @@ func TestMemoryStore_PersistencePreservesPasswordHash(t *testing.T) {
 		t.Fatalf("password hash mismatch: %v", err)
 	}
 }
+
+func TestMemoryStore_PersistencePreservesDocumentsAndAmendments(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbFile := filepath.Join(tmpDir, "full_state.json")
+
+	store1 := repository.NewMemoryStore()
+	store1.SetPersistenceFile(dbFile)
+
+	ctx := context.Background()
+	identID := uuid.New()
+	docID := uuid.New()
+	amendID := uuid.New()
+
+	if err := store1.Documents.Create(ctx, &domain.IdentityDocument{
+		ID:           docID,
+		IdentityID:   identID,
+		DocumentType: "PASSPORT",
+		DocumentName: "passport.pdf",
+		MimeType:     "application/pdf",
+		FileSize:     128,
+		SHA256Hash:   "abc123",
+		Status:       "PENDING",
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("Create document failed: %v", err)
+	}
+
+	if err := store1.Amendments.Create(ctx, &domain.AmendmentRequest{
+		ID:               amendID,
+		IdentityID:       identID,
+		RequestedChanges: map[string]interface{}{"city": "Pune"},
+		CurrentValues:    map[string]interface{}{"city": "Mumbai"},
+		Justification:    "Relocated",
+		DocumentIDs:      []uuid.UUID{docID},
+		Status:           domain.AmendmentStatusPending,
+		CreatedAt:        time.Now().UTC(),
+		UpdatedAt:        time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("Create amendment failed: %v", err)
+	}
+
+	store2 := repository.NewMemoryStore()
+	loaded, err := store2.LoadFromFile(dbFile)
+	if err != nil || !loaded {
+		t.Fatalf("LoadFromFile failed: loaded=%v err=%v", loaded, err)
+	}
+
+	doc, err := store2.Documents.GetByID(ctx, docID)
+	if err != nil || doc.DocumentName != "passport.pdf" {
+		t.Fatalf("expected persisted document, got err=%v doc=%+v", err, doc)
+	}
+
+	amend, err := store2.Amendments.GetByID(ctx, amendID)
+	if err != nil || amend.Justification != "Relocated" {
+		t.Fatalf("expected persisted amendment, got err=%v amend=%+v", err, amend)
+	}
+}

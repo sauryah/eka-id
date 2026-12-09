@@ -44,11 +44,22 @@ func GetRequestID(ctx context.Context) string {
 	return ""
 }
 
+// SecurityHeaders applies baseline HTTP security headers to all responses
+func SecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // CORS middleware handles cross-origin requests
 func CORS(allowedOrigins string) func(http.Handler) http.Handler {
 	var originsList []string
 	allowAll := false
-	if allowedOrigins == "*" {
+	if strings.TrimSpace(allowedOrigins) == "*" {
 		allowAll = true
 	} else {
 		for _, o := range strings.Split(allowedOrigins, ",") {
@@ -76,6 +87,7 @@ func CORS(allowedOrigins string) func(http.Handler) http.Handler {
 				if originAllowed {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
+					w.Header().Add("Vary", "Origin")
 				}
 			}
 
@@ -102,10 +114,11 @@ type RateLimiter interface {
 	Ping(ctx context.Context) error
 }
 
-// MemoryRateLimiter provides thread-safe in-memory sliding window rate limiting
+// MemoryRateLimiter provides thread-safe in-memory sliding window rate limiting with bounded cleanup
 type MemoryRateLimiter struct {
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	clients map[string][]time.Time
+	ops     uint64
 }
 
 func NewMemoryRateLimiter() *MemoryRateLimiter {
@@ -120,6 +133,16 @@ func (m *MemoryRateLimiter) Allow(ctx context.Context, key string, limit int, wi
 
 	now := time.Now()
 	cutoff := now.Add(-window)
+
+	// Periodically prune stale client buckets to prevent unbounded memory growth
+	m.ops++
+	if m.ops%256 == 0 || len(m.clients) > 2048 {
+		for k, timestamps := range m.clients {
+			if len(timestamps) == 0 || !timestamps[len(timestamps)-1].After(cutoff) {
+				delete(m.clients, k)
+			}
+		}
+	}
 
 	var valid []time.Time
 	for _, t := range m.clients[key] {
@@ -147,32 +170,111 @@ func (m *MemoryRateLimiter) Allow(ctx context.Context, key string, limit int, wi
 	return true, remaining, window
 }
 
+// TrustedProxyMatcher checks whether a remote IP belongs to configured trusted proxy IPs or CIDRs
+type TrustedProxyMatcher struct {
+	nets []*net.IPNet
+	ips  []net.IP
+}
+
+func NewTrustedProxyMatcher(proxies string) *TrustedProxyMatcher {
+	matcher := &TrustedProxyMatcher{}
+	for _, entry := range strings.Split(proxies, ",") {
+		clean := strings.TrimSpace(entry)
+		if clean == "" {
+			continue
+		}
+		if _, cidr, err := net.ParseCIDR(clean); err == nil {
+			matcher.nets = append(matcher.nets, cidr)
+			continue
+		}
+		if ip := net.ParseIP(clean); ip != nil {
+			matcher.ips = append(matcher.ips, ip)
+		}
+	}
+	return matcher
+}
+
+func (t *TrustedProxyMatcher) IsTrusted(ipStr string) bool {
+	parsed := net.ParseIP(ipStr)
+	if parsed == nil {
+		return false
+	}
+	if t == nil || (len(t.nets) == 0 && len(t.ips) == 0) {
+		return isDefaultTrustedProxy(parsed)
+	}
+	for _, ip := range t.ips {
+		if ip.Equal(parsed) {
+			return true
+		}
+	}
+	for _, cidr := range t.nets {
+		if cidr.Contains(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDefaultTrustedProxy(parsed net.IP) bool {
+	if parsed.IsLoopback() {
+		return true
+	}
+	if ip4 := parsed.To4(); ip4 != nil {
+		if ip4[0] == 10 ||
+			(ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
+			(ip4[0] == 192 && ip4[1] == 168) {
+			return true
+		}
+	}
+	return false
+}
+
 // HybridRateLimiter implements Redis-backed distributed rate limiting with seamless in-memory fallback
 type HybridRateLimiter struct {
-	redisHost     string
-	redisPort     string
-	redisPassword string
-	memLimiter    *MemoryRateLimiter
-	redisEnabled  bool
-	redisMu       sync.Mutex
-	redisConn     net.Conn
-	redisReader   *bufio.Reader
+	redisHost      string
+	redisPort      string
+	redisPassword  string
+	redisDB        int
+	memLimiter     *MemoryRateLimiter
+	redisEnabled   bool
+	redisMu        sync.Mutex
+	redisConn      net.Conn
+	redisReader    *bufio.Reader
+	trustedProxies *TrustedProxyMatcher
 }
 
 func NewHybridRateLimiter(host, port, password string) *HybridRateLimiter {
-	limiter := &HybridRateLimiter{
-		redisHost:     host,
-		redisPort:     port,
-		redisPassword: password,
-		memLimiter:    NewMemoryRateLimiter(),
-		redisEnabled:  host != "" && port != "",
+	return &HybridRateLimiter{
+		redisHost:      host,
+		redisPort:      port,
+		redisPassword:  password,
+		memLimiter:     NewMemoryRateLimiter(),
+		redisEnabled:   host != "" && port != "",
+		trustedProxies: NewTrustedProxyMatcher(""),
 	}
-	return limiter
+}
+
+func NewHybridRateLimiterWithConfig(host, port, password string, db int, trustedProxies string) *HybridRateLimiter {
+	return &HybridRateLimiter{
+		redisHost:      host,
+		redisPort:      port,
+		redisPassword:  password,
+		redisDB:        db,
+		memLimiter:     NewMemoryRateLimiter(),
+		redisEnabled:   host != "" && port != "",
+		trustedProxies: NewTrustedProxyMatcher(trustedProxies),
+	}
 }
 
 // NewRateLimiter backward compatibility constructor
 func NewRateLimiter(limit int, window time.Duration) *HybridRateLimiter {
 	return NewHybridRateLimiter("", "", "")
+}
+
+func (h *HybridRateLimiter) Close() {
+	h.redisMu.Lock()
+	defer h.redisMu.Unlock()
+	h.closeRedisConn()
 }
 
 func (h *HybridRateLimiter) Ping(ctx context.Context) error {
@@ -186,6 +288,7 @@ func (h *HybridRateLimiter) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 
 	_, err = fmt.Fprintf(conn, "*1\r\n$4\r\nPING\r\n")
 	if err != nil {
@@ -205,10 +308,8 @@ func (h *HybridRateLimiter) Allow(ctx context.Context, key string, limit int, wi
 		return h.memLimiter.Allow(ctx, key, limit, window)
 	}
 
-	// Attempt Redis sliding window log
 	allowed, remaining, resetAfter, err := h.allowRedis(key, limit, window)
 	if err != nil {
-		// Gracefully fall back to memory limiter without blocking or failing
 		return h.memLimiter.Allow(ctx, key, limit, window)
 	}
 
@@ -231,9 +332,7 @@ func (h *HybridRateLimiter) allowRedis(key string, limit int, window time.Durati
 	member := fmt.Sprintf("%d-%s", nowMs, uuid.New().String()[:8])
 	redisKey := fmt.Sprintf("ratelimit:%s", key)
 
-	// Step 1: Remove timestamps older than cutoff
 	remCmd := fmt.Sprintf("*4\r\n$17\r\nZREMRANGEBYSCORE\r\n$%d\r\n%s\r\n$4\r\n-inf\r\n$%d\r\n%d\r\n", len(redisKey), redisKey, len(strconv.FormatInt(cutoffMs, 10)), cutoffMs)
-	// Step 2: Get current count
 	cardCmd := fmt.Sprintf("*2\r\n$5\r\nZCARD\r\n$%d\r\n%s\r\n", len(redisKey), redisKey)
 
 	_, err = conn.Write([]byte(remCmd + cardCmd))
@@ -242,14 +341,11 @@ func (h *HybridRateLimiter) allowRedis(key string, limit int, window time.Durati
 		return false, 0, 0, err
 	}
 
-	// Read ZREMRANGEBYSCORE response
-	_, err = reader.ReadString('\n')
-	if err != nil {
+	if _, err = reader.ReadString('\n'); err != nil {
 		h.closeRedisConn()
 		return false, 0, 0, err
 	}
 
-	// Read ZCARD response: :<count>\r\n
 	cardLine, err := reader.ReadString('\n')
 	if err != nil || !strings.HasPrefix(cardLine, ":") {
 		h.closeRedisConn()
@@ -257,23 +353,19 @@ func (h *HybridRateLimiter) allowRedis(key string, limit int, window time.Durati
 	}
 
 	currentCount, _ := strconv.Atoi(strings.TrimSpace(cardLine[1:]))
-
 	if currentCount >= limit {
 		return false, 0, window, nil
 	}
 
-	// Step 3: Add new entry and set expire
 	windowSec := int(window.Seconds()) + 5
 	zaddCmd := fmt.Sprintf("*4\r\n$4\r\nZADD\r\n$%d\r\n%s\r\n$%d\r\n%d\r\n$%d\r\n%s\r\n", len(redisKey), redisKey, len(strconv.FormatInt(nowMs, 10)), nowMs, len(member), member)
 	expCmd := fmt.Sprintf("*3\r\n$6\r\nEXPIRE\r\n$%d\r\n%s\r\n$%d\r\n%d\r\n", len(redisKey), redisKey, len(strconv.Itoa(windowSec)), windowSec)
 
-	_, err = conn.Write([]byte(zaddCmd + expCmd))
-	if err != nil {
+	if _, err = conn.Write([]byte(zaddCmd + expCmd)); err != nil {
 		h.closeRedisConn()
 		return false, 0, 0, err
 	}
 
-	// Read responses
 	_, err1 := reader.ReadString('\n')
 	_, err2 := reader.ReadString('\n')
 	if err1 != nil || err2 != nil {
@@ -305,10 +397,22 @@ func (h *HybridRateLimiter) getRedisConn() (net.Conn, *bufio.Reader, error) {
 			_ = conn.Close()
 			return nil, nil, err
 		}
-		_, err = reader.ReadString('\n')
+		if line, err := reader.ReadString('\n'); err != nil || strings.HasPrefix(line, "-") {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("redis auth failed: %v", err)
+		}
+	}
+
+	if h.redisDB > 0 {
+		dbStr := strconv.Itoa(h.redisDB)
+		_, err = fmt.Fprintf(conn, "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", len(dbStr), dbStr)
 		if err != nil {
 			_ = conn.Close()
 			return nil, nil, err
+		}
+		if line, err := reader.ReadString('\n'); err != nil || strings.HasPrefix(line, "-") {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("redis select failed: %v", err)
 		}
 	}
 
@@ -325,31 +429,19 @@ func (h *HybridRateLimiter) closeRedisConn() {
 	}
 }
 
-func isTrustedProxy(ip string) bool {
-	parsed := net.ParseIP(ip)
-	if parsed == nil {
-		return false
-	}
-	if parsed.IsLoopback() {
-		return true
-	}
-	if ip4 := parsed.To4(); ip4 != nil {
-		if ip4[0] == 10 ||
-			(ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
-			(ip4[0] == 192 && ip4[1] == 168) {
-			return true
-		}
-	}
-	return false
-}
-
-func extractClientIP(r *http.Request) string {
+// GetClientIP extracts the real client IP, honoring X-Forwarded-For / X-Real-IP only from trusted proxies
+func GetClientIP(r *http.Request, trusted ...*TrustedProxyMatcher) string {
 	remoteIP := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(remoteIP); err == nil {
 		remoteIP = host
 	}
 
-	if isTrustedProxy(remoteIP) {
+	var matcher *TrustedProxyMatcher
+	if len(trusted) > 0 {
+		matcher = trusted[0]
+	}
+
+	if matcher.IsTrusted(remoteIP) {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
 			parts := strings.Split(forwarded, ",")
 			clientIP := strings.TrimSpace(parts[0])
@@ -368,7 +460,9 @@ func extractClientIP(r *http.Request) string {
 }
 
 func (h *HybridRateLimiter) Limit(limit int, window time.Duration) func(http.Handler) http.Handler {
-	return h.LimitWithKey(extractClientIP, limit, window)
+	return h.LimitWithKey(func(r *http.Request) string {
+		return GetClientIP(r, h.trustedProxies)
+	}, limit, window)
 }
 
 func (h *HybridRateLimiter) LimitWithKey(keyFunc func(*http.Request) string, limit int, window time.Duration) func(http.Handler) http.Handler {
@@ -406,11 +500,11 @@ func AuthMiddleware(authSvc *service.AuthService) func(http.Handler) http.Handle
 			authHeader := r.Header.Get("Authorization")
 			var tokenString string
 			if authHeader != "" && strings.HasPrefix(authHeader, "Bearer ") {
-				tokenString = strings.TrimPrefix(authHeader, "Bearer ")
-			} else if strings.HasSuffix(r.URL.Path, "/events/stream") {
+				tokenString = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+			} else if r.URL.Path == "/api/v1/events/stream" {
 				// Query param token is ONLY permitted on the real-time SSE stream endpoint
 				// where browser EventSource API does not support custom Authorization headers.
-				tokenString = r.URL.Query().Get("token")
+				tokenString = strings.TrimSpace(r.URL.Query().Get("token"))
 			}
 
 			if tokenString == "" {
@@ -460,6 +554,12 @@ func RequireRole(allowedRoles ...string) func(http.Handler) http.Handler {
 			if claims == nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]string{
+						"code":    "UNAUTHORIZED",
+						"message": "Authentication required.",
+					},
+				})
 				return
 			}
 

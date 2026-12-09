@@ -20,28 +20,38 @@ import (
 	"github.com/sauryah/eka-id/services/api/internal/handler"
 	"github.com/sauryah/eka-id/services/api/internal/middleware"
 	"github.com/sauryah/eka-id/services/api/internal/repository"
+	"github.com/sauryah/eka-id/services/api/internal/search"
 	"github.com/sauryah/eka-id/services/api/internal/service"
 	"golang.org/x/crypto/bcrypt"
 )
 
 func main() {
 	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		if cfg.IsProduction() {
+			log.Fatalf("[FATAL] Invalid production configuration: %v", err)
+		}
+		log.Printf("[WARN] Configuration warning: %v", err)
+	}
 	log.Printf("[INFO] Starting EKA ID Core API server in %s mode...", cfg.Environment)
 
-	// Repositories initialization
-	var userRepo repository.UserRepository
-	var identRepo repository.IdentityRepository
-	var profRepo repository.ProfileRepository
-	var orgRepo repository.OrganizationRepository
-	var verifRepo repository.VerificationRepository
-	var qrRepo repository.QRRepository
-	var credRepo repository.CredentialRepository
-	var auditRepo repository.AuditRepository
-	var dedupRepo repository.DuplicateRepository
-	var docRepo repository.DocumentRepository
-	var amendRepo repository.AmendmentRepository
+	var (
+		userRepo  repository.UserRepository
+		identRepo repository.IdentityRepository
+		profRepo  repository.ProfileRepository
+		orgRepo   repository.OrganizationRepository
+		verifRepo repository.VerificationRepository
+		qrRepo    repository.QRRepository
+		credRepo  repository.CredentialRepository
+		auditRepo repository.AuditRepository
+		dedupRepo repository.DuplicateRepository
+		docRepo   repository.DocumentRepository
+		amendRepo repository.AmendmentRepository
+	)
 
-	// Attempt PostgreSQL connection with retry loop
+	var dbChecker handler.ReadinessChecker
+	var sqlDB *sql.DB
+
 	dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
 		cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName, cfg.DBSSLMode,
 	)
@@ -49,6 +59,11 @@ func main() {
 	var dbConnected bool
 	var lastPingErr error
 	if err == nil {
+		db.SetMaxOpenConns(25)
+		db.SetMaxIdleConns(5)
+		db.SetConnMaxLifetime(5 * time.Minute)
+		db.SetConnMaxIdleTime(2 * time.Minute)
+
 		for attempt := 1; attempt <= 5; attempt++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if pingErr := db.PingContext(ctx); pingErr == nil {
@@ -65,17 +80,22 @@ func main() {
 			}
 			cancel()
 		}
+		if !dbConnected {
+			_ = db.Close()
+		}
 	} else {
 		lastPingErr = err
 	}
 
 	if dbConnected {
+		sqlDB = db
 		pgStore := repository.NewPostgresStore(db)
 		if migErr := pgStore.AutoMigrate(context.Background()); migErr != nil {
 			log.Printf("[WARN] AutoMigrate warning: %v", migErr)
 		} else {
 			log.Printf("[INFO] PostgreSQL schema auto-migrated successfully.")
 		}
+		dbChecker = pgStore
 		userRepo = pgStore.Users
 		identRepo = pgStore.Identities
 		profRepo = pgStore.Profiles
@@ -122,31 +142,96 @@ func main() {
 	identSvc := service.NewIdentityService(identRepo, profRepo, auditSvc)
 	dedupSvc := service.NewDeduplicationService(profRepo, dedupRepo, identRepo, auditSvc)
 	authSvc := service.NewAuthService(userRepo, identSvc, profRepo, dedupSvc, auditSvc, cfg.JWTSecret)
-	if cfg.Environment == "development" && cfg.MockOTPCode != "" {
+	authSvc.SetJWTExpiration(cfg.JWTExpirationHours)
+	if !cfg.IsProduction() && cfg.MockOTPCode != "" {
 		authSvc.SetDevMockOTP(true, cfg.MockOTPCode)
 	}
 	qrSvc := service.NewQRService(qrRepo, identRepo, profRepo, auditSvc, cfg.VerifyURLPrefix)
 	verifSvc := service.NewVerificationService(verifRepo, identRepo, profRepo, auditSvc)
+	verifSvc.SetOrgRepository(orgRepo)
 	vcSvc := service.NewVCService(identRepo, profRepo, orgRepo, credRepo, auditSvc, cfg.JWTSecret, cfg.VerifyURLPrefix)
 	amendSvc := service.NewAmendmentService(docRepo, amendRepo, identRepo, profRepo, auditSvc, vcSvc)
 
-	// Handler Layer
-	h := handler.NewHandlers(authSvc, identSvc, qrSvc, verifSvc, dedupSvc, auditSvc, vcSvc, amendSvc, profRepo, credRepo)
-
 	// Rate Limiter Setup (Hybrid: Redis with In-Memory fallback)
-	rateLimiter := middleware.NewHybridRateLimiter(cfg.RedisHost, cfg.RedisPort, cfg.RedisPassword)
+	rateLimiter := middleware.NewHybridRateLimiterWithConfig(cfg.RedisHost, cfg.RedisPort, cfg.RedisPassword, cfg.RedisDB, cfg.TrustedProxies)
 	if err := rateLimiter.Ping(context.Background()); err != nil {
 		log.Printf("[INFO] Redis not available (%v) — using resilient in-memory sliding-window rate limiter", err)
 	} else {
 		log.Printf("[INFO] Connected to Redis on %s:%s for distributed rate limiting", cfg.RedisHost, cfg.RedisPort)
 	}
 
-	// Router Setup
+	// Handler Layer
+	h := handler.NewHandlers(authSvc, identSvc, qrSvc, verifSvc, dedupSvc, auditSvc, vcSvc, amendSvc, profRepo, credRepo)
+	h.SetTrustedProxies(cfg.TrustedProxies)
+	h.SetReadinessCheckers(dbChecker, rateLimiter)
+
+	// Search Engine Setup (Meilisearch with automatic graceful SQL/Memory fallback)
+	meiliClient := search.NewMeiliClient(cfg.MeiliHost, cfg.MeiliPort, cfg.MeiliMasterKey)
+	if err := meiliClient.Ping(context.Background()); err != nil {
+		log.Printf("[INFO] Meilisearch not available (%v) — using database/in-memory search fallback", err)
+	} else {
+		log.Printf("[INFO] Connected to Meilisearch on %s:%s", cfg.MeiliHost, cfg.MeiliPort)
+		if idxErr := meiliClient.EnsureIndexes(context.Background()); idxErr != nil {
+			log.Printf("[WARN] Meilisearch index init warning: %v", idxErr)
+		} else {
+			syncIdentitiesToSearch(context.Background(), meiliClient, identRepo, profRepo)
+		}
+	}
+	h.SetSearchClient(meiliClient)
+
+	r := buildRouter(h, authSvc, rateLimiter, cfg.CorsAllowedOrigins)
+
+	serverAddr := fmt.Sprintf("%s:%s", cfg.ServerHost, cfg.ServerPort)
+	srv := &http.Server{
+		Addr:              serverAddr,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	stopChan := make(chan os.Signal, 1)
+	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		log.Printf("[INFO] EKA ID Platform API listening at http://%s", serverAddr)
+		log.Printf("[INFO] Interactive OpenAPI Docs available at http://%s/api/v1/docs", serverAddr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("[FATAL] Server terminated: %v", err)
+		}
+	}()
+
+	<-stopChan
+	log.Printf("[INFO] Shutting down EKA ID Platform API server gracefully...")
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[ERROR] Server forced to shutdown: %v", err)
+	} else {
+		log.Printf("[INFO] Server exited cleanly.")
+	}
+
+	rateLimiter.Close()
+	if sqlDB != nil {
+		_ = sqlDB.Close()
+	}
+}
+
+func buildRouter(
+	h *handler.Handlers,
+	authSvc *service.AuthService,
+	rateLimiter middleware.RateLimiter,
+	corsAllowedOrigins string,
+) http.Handler {
 	r := chi.NewRouter()
 	r.Use(chimw.Logger)
 	r.Use(chimw.Recoverer)
 	r.Use(middleware.RequestID)
-	r.Use(middleware.CORS(cfg.CorsAllowedOrigins))
+	r.Use(middleware.SecurityHeaders)
+	r.Use(middleware.CORS(corsAllowedOrigins))
 
 	// Global general rate limit (100 req/min)
 	r.Use(rateLimiter.Limit(100, time.Minute))
@@ -201,7 +286,6 @@ func main() {
 
 			r.Get("/identities/me", h.GetMyIdentity)
 			r.Post("/qr/generate", h.GenerateQR)
-			r.Post("/verification-requests", h.CreateVerificationRequest)
 			r.Get("/verification-requests/pending", h.ListPendingVerificationRequests)
 			r.Post("/verification-requests/{id}/respond", h.RespondVerificationRequest)
 			r.Get("/events/stream", h.EventsStream)
@@ -211,6 +295,14 @@ func main() {
 			r.Get("/identities/me/documents", h.ListMyDocuments)
 			r.Post("/identities/me/amendments", h.CreateAmendmentRequest)
 			r.Get("/identities/me/amendments", h.ListMyAmendments)
+		})
+
+		// Organization / Verifier Endpoints (RBAC enforced)
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.AuthMiddleware(authSvc))
+			r.Use(middleware.RequireRole(domain.RoleOrgAdmin, domain.RoleOrgMember, domain.RoleSystemAdmin))
+
+			r.Post("/verification-requests", h.CreateVerificationRequest)
 		})
 
 		// Admin Privileged Endpoints
@@ -230,43 +322,13 @@ func main() {
 		})
 	})
 
-	serverAddr := fmt.Sprintf("%s:%s", cfg.ServerHost, cfg.ServerPort)
-	srv := &http.Server{
-		Addr:              serverAddr,
-		Handler:           r,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-
-	stopChan := make(chan os.Signal, 1)
-	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		log.Printf("[INFO] EKA ID Platform API listening at http://%s", serverAddr)
-		log.Printf("[INFO] Interactive OpenAPI Docs available at http://%s/api/v1/docs", serverAddr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[FATAL] Server terminated: %v", err)
-		}
-	}()
-
-	<-stopChan
-	log.Printf("[INFO] Shutting down EKA ID Platform API server gracefully...")
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("[ERROR] Server forced to shutdown: %v", err)
-	} else {
-		log.Printf("[INFO] Server exited cleanly.")
-	}
+	return r
 }
 
 func seedMemoryStore(m *repository.MemoryStore) {
 	ctx := context.Background()
 	hash, _ := bcrypt.GenerateFromPassword([]byte("Password123!"), bcrypt.DefaultCost)
+	now := time.Now().UTC()
 
 	// Admin
 	adminID := uuid.MustParse("a0000000-0000-0000-0000-000000000001")
@@ -276,8 +338,8 @@ func seedMemoryStore(m *repository.MemoryStore) {
 		PasswordHash: string(hash),
 		Role:         domain.RoleSystemAdmin,
 		Status:       domain.IdentityStatusActive,
-		CreatedAt:    time.Now().UTC(),
-		UpdatedAt:    time.Now().UTC(),
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	})
 
 	// John Mathew
@@ -289,12 +351,12 @@ func seedMemoryStore(m *repository.MemoryStore) {
 		PasswordHash: string(hash),
 		Role:         domain.RoleUser,
 		Status:       domain.IdentityStatusActive,
-		CreatedAt:    time.Now().UTC(),
-		UpdatedAt:    time.Now().UTC(),
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	})
 
 	johnIdentID := uuid.MustParse("c0000000-0000-0000-0000-000000000003")
-	verifiedAt := time.Now().UTC().Add(-240 * time.Hour)
+	verifiedAt := now.Add(-240 * time.Hour)
 	_ = m.Identities.Create(ctx, &domain.Identity{
 		ID:                johnIdentID,
 		EkaID:             "EKA-7K4M-92PX",
@@ -303,7 +365,7 @@ func seedMemoryStore(m *repository.MemoryStore) {
 		VerificationLevel: domain.VerificationTier1Basic,
 		VerifiedAt:        &verifiedAt,
 		CreatedAt:         verifiedAt,
-		UpdatedAt:         time.Now().UTC(),
+		UpdatedAt:         now,
 	})
 
 	_ = m.Profiles.Create(ctx, &domain.Profile{
@@ -311,7 +373,7 @@ func seedMemoryStore(m *repository.MemoryStore) {
 		LegalName:       "John Mathew",
 		DateOfBirth:     "1992-05-14",
 		Gender:          "MALE",
-		ProfilePhotoURL: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300&h=300&fit=crop&crop=faces",
+		ProfilePhotoURL: "/avatars/john.svg",
 		Phone:           "+919876500001",
 		Email:           "john.mathew@example.com",
 		AddressLine1:    "42 Innovation Park, Koramangala",
@@ -327,23 +389,36 @@ func seedMemoryStore(m *repository.MemoryStore) {
 			},
 		},
 		CreatedAt: verifiedAt,
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: now,
+	})
+
+	// Org Admin (Sarah Recruiter at Acme Technologies Ltd.)
+	orgAdminID := uuid.MustParse("e0000000-0000-0000-0000-000000000005")
+	_ = m.Users.Create(ctx, &domain.User{
+		ID:           orgAdminID,
+		Email:        "sarah.recruiter@acme.example.com",
+		Phone:        "+919876599999",
+		PasswordHash: string(hash),
+		Role:         domain.RoleOrgAdmin,
+		Status:       domain.IdentityStatusActive,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	})
 
 	// Sample Credential
 	_ = m.Credentials.Create(ctx, &domain.Credential{
-		ID:                 uuid.MustParse("e0000000-0000-0000-0000-000000000005"),
+		ID:                 uuid.MustParse("a1111111-1111-1111-1111-111111111111"),
 		IdentityID:         johnIdentID,
 		Type:               "EMPLOYMENT",
 		IssuerName:         "Acme Technologies Ltd.",
 		Status:             "ACTIVE",
-		IssuedAt:           time.Now().Add(-365 * 24 * time.Hour),
+		IssuedAt:           now.Add(-365 * 24 * time.Hour),
 		VerificationMethod: "CORPORATE_DIGITAL_SIGNATURE",
 		Metadata: map[string]interface{}{
 			"title":      "Senior Systems Architect",
 			"department": "Platform Engineering",
 		},
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: now,
 	})
 
 	// Sample Pending Verification Request from Org
@@ -354,8 +429,8 @@ func seedMemoryStore(m *repository.MemoryStore) {
 		Slug:       "acme-tech",
 		ApiKeyHash: string(hash),
 		Status:     "ACTIVE",
-		CreatedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	})
 
 	_ = m.Verification.CreateRequest(ctx, &domain.VerificationRequest{
@@ -367,8 +442,8 @@ func seedMemoryStore(m *repository.MemoryStore) {
 		RequestedScopes: []string{"identity_valid", "name_match", "phone"},
 		Purpose:         "Senior Technical Role Background Onboarding",
 		Status:          domain.RequestStatusPending,
-		ExpiresAt:       time.Now().Add(7 * 24 * time.Hour),
-		CreatedAt:       time.Now().UTC(),
+		ExpiresAt:       now.Add(7 * 24 * time.Hour),
+		CreatedAt:       now,
 	})
 
 	// Initial Audit Events
@@ -387,29 +462,103 @@ func seedMemoryStore(m *repository.MemoryStore) {
 	})
 }
 
+func syncIdentitiesToSearch(
+	ctx context.Context,
+	client *search.MeiliClient,
+	identRepo repository.IdentityRepository,
+	profRepo repository.ProfileRepository,
+) {
+	idents, _, err := identRepo.List(ctx, 100, 0)
+	if err != nil || len(idents) == 0 {
+		return
+	}
+	docs := make([]search.IdentityDocument, 0, len(idents))
+	for _, ident := range idents {
+		doc := search.IdentityDocument{
+			ID:                ident.ID.String(),
+			EkaID:             ident.EkaID,
+			UserID:            ident.UserID.String(),
+			Status:            ident.Status,
+			VerificationLevel: ident.VerificationLevel,
+			CreatedAt:         ident.CreatedAt.UTC().Format(time.RFC3339),
+		}
+		if prof, err := profRepo.GetByIdentityID(ctx, ident.ID); err == nil && prof != nil {
+			doc.LegalName = prof.LegalName
+			doc.Email = prof.Email
+		}
+		docs = append(docs, doc)
+	}
+	if err := client.IndexIdentities(ctx, docs); err != nil {
+		log.Printf("[WARN] Failed initial Meilisearch sync: %v", err)
+	}
+}
+
 func serveOpenAPIDocs(w http.ResponseWriter, r *http.Request) {
 	html := `<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <title>EKA ID Platform â€” OpenAPI Documentation</title>
+  <title>EKA ID Platform — OpenAPI Documentation</title>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" type="text/css" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; }
+    header { background: #0f172a; color: #fff; padding: 20px 32px; border-bottom: 3px solid #0f766e; }
+    header h1 { margin: 0; font-size: 20px; }
+    header p { margin: 6px 0 0; font-size: 13px; color: #94a3b8; }
+    main { max-width: 1000px; margin: 24px auto; padding: 0 20px; }
+    .toolbar { display: flex; gap: 12px; margin-bottom: 16px; align-items: center; }
+    .btn { background: #0f766e; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; margin-bottom: 12px; }
+    .ep { display: flex; align-items: center; gap: 10px; font-family: ui-monospace, monospace; font-size: 13px; }
+    .method { padding: 3px 8px; border-radius: 4px; font-weight: 700; font-size: 11px; color: #fff; }
+    .GET { background: #0284c7; } .POST { background: #0f766e; }
+    .summary { margin: 6px 0 0; font-size: 13px; color: #475569; }
+    pre { background: #0f172a; color: #5eead4; padding: 16px; border-radius: 10px; overflow: auto; font-size: 12px; line-height: 1.5; }
+  </style>
 </head>
 <body>
-  <div id="swagger-ui"></div>
-  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <header>
+    <h1>EKA ID Platform — Self-Hosted OpenAPI 3.0 Reference</h1>
+    <p>100% self-contained documentation served locally with zero external CDN dependencies.</p>
+  </header>
+  <main>
+    <div class="toolbar">
+      <a class="btn" href="/api/v1/openapi.yaml" target="_blank">Download openapi.yaml</a>
+      <a class="btn" style="background:#334155" href="/health" target="_blank">Check /health</a>
+      <a class="btn" style="background:#334155" href="/ready" target="_blank">Check /ready</a>
+    </div>
+    <div id="endpoints"></div>
+    <h3>Raw OpenAPI 3.0 Specification</h3>
+    <pre id="spec">Loading /api/v1/openapi.yaml...</pre>
+  </main>
   <script>
-    window.onload = () => {
-      window.ui = SwaggerUIBundle({
-        url: '/api/v1/openapi.yaml',
-        dom_id: '#swagger-ui',
-      });
-    };
+    fetch('/api/v1/openapi.yaml').then(r => r.text()).then(yaml => {
+      document.getElementById('spec').textContent = yaml;
+      const lines = yaml.split('\n');
+      const container = document.getElementById('endpoints');
+      let currentPath = '';
+      let currentMethod = '';
+      for (const line of lines) {
+        const pathMatch = line.match(/^  (\/[^:]+):\s*$/);
+        if (pathMatch) { currentPath = pathMatch[1]; continue; }
+        const methodMatch = line.match(/^    (get|post|put|patch|delete):\s*$/i);
+        if (methodMatch) { currentMethod = methodMatch[1].toUpperCase(); continue; }
+        const sumMatch = line.match(/^      summary:\s*(.+)$/);
+        if (sumMatch && currentPath && currentMethod) {
+          const card = document.createElement('div');
+          card.className = 'card';
+          card.innerHTML = '<div class="ep"><span class="method ' + currentMethod + '">' + currentMethod + '</span><strong>/api/v1' + currentPath + '</strong></div><p class="summary">' + sumMatch[1].replace(/</g, '&lt;') + '</p>';
+          container.appendChild(card);
+        }
+      }
+    }).catch(err => {
+      document.getElementById('spec').textContent = 'Failed to load spec: ' + err;
+    });
   </script>
 </body>
 </html>`
-	w.Header().Set("Content-Type", "text/html")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(html))
 }

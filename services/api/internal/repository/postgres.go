@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +43,28 @@ func NewPostgresStore(db *sql.DB) *PostgresStore {
 		Documents:     &PostgresDocumentRepo{db: db},
 		Amendments:    &PostgresAmendmentRepo{db: db},
 	}
+}
+
+func (s *PostgresStore) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+func mapPGError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func checkRowsAffected(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *PostgresStore) AutoMigrate(ctx context.Context) error {
@@ -91,6 +116,7 @@ func (s *PostgresStore) AutoMigrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS idx_profiles_phone ON profiles(phone);
 	CREATE INDEX IF NOT EXISTS idx_profiles_email ON profiles(email);
 	CREATE INDEX IF NOT EXISTS idx_profiles_legal_name ON profiles(legal_name);
+	CREATE INDEX IF NOT EXISTS idx_profiles_lower_legal_name ON profiles(LOWER(legal_name));
 
 	CREATE TABLE IF NOT EXISTS organizations (
 		id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -146,6 +172,7 @@ func (s *PostgresStore) AutoMigrate(ctx context.Context) error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_qr_tokens_token ON qr_tokens(token);
+	CREATE INDEX IF NOT EXISTS idx_qr_tokens_expires_at ON qr_tokens(expires_at);
 
 	CREATE TABLE IF NOT EXISTS credentials (
 		id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -191,6 +218,7 @@ func (s *PostgresStore) AutoMigrate(ctx context.Context) error {
 		reviewed_at TIMESTAMPTZ,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
+	CREATE INDEX IF NOT EXISTS idx_dup_flags_status ON duplicate_flags(status);
 
 	CREATE TABLE IF NOT EXISTS identity_documents (
 		id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -230,7 +258,7 @@ func (s *PostgresStore) AutoMigrate(ctx context.Context) error {
 	// Ensure default seed organization exists for verification workflows
 	defaultOrgSQL := `
 		INSERT INTO organizations (id, name, slug, api_key_hash, status)
-		VALUES ('d0000000-0000-0000-0000-000000000004', 'Acme Technologies Ltd.', 'acme-technologies-ltd.', '$2a$10$7zB3c8W1x0mU4Wb/5R/uCe4NqYJ6oGZvhP7lX5W8T5Yw3jR6uWk1a', 'ACTIVE')
+		VALUES ('d0000000-0000-0000-0000-000000000004', 'Acme Technologies Ltd.', 'acme-tech', '$2a$10$M66rlEdbPSmBtyGp/LB5AObux5GOugkwEpv9k0vXmq0WdWxswXa3q', 'ACTIVE')
 		ON CONFLICT (id) DO NOTHING;
 	`
 	_, _ = s.db.ExecContext(ctx, defaultOrgSQL)
@@ -239,7 +267,7 @@ func (s *PostgresStore) AutoMigrate(ctx context.Context) error {
 
 // --- User Repository ---
 
-type PostgresUserRepo struct { db *sql.DB }
+type PostgresUserRepo struct{ db *sql.DB }
 
 func (r *PostgresUserRepo) Create(ctx context.Context, user *domain.User) error {
 	query := `
@@ -258,7 +286,7 @@ func (r *PostgresUserRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.U
 	var u domain.User
 	var phone sql.NullString
 	if err := row.Scan(&u.ID, &u.Email, &phone, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UpdatedAt); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	if phone.Valid {
 		u.Phone = phone.String
@@ -272,7 +300,7 @@ func (r *PostgresUserRepo) GetByEmail(ctx context.Context, email string) (*domai
 	var u domain.User
 	var phone sql.NullString
 	if err := row.Scan(&u.ID, &u.Email, &phone, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UpdatedAt); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	if phone.Valid {
 		u.Phone = phone.String
@@ -282,13 +310,16 @@ func (r *PostgresUserRepo) GetByEmail(ctx context.Context, email string) (*domai
 
 func (r *PostgresUserRepo) Update(ctx context.Context, user *domain.User) error {
 	query := `UPDATE users SET email = $1, phone = $2, role = $3, status = $4, updated_at = NOW() WHERE id = $5`
-	_, err := r.db.ExecContext(ctx, query, user.Email, user.Phone, user.Role, user.Status, user.ID)
-	return err
+	res, err := r.db.ExecContext(ctx, query, user.Email, user.Phone, user.Role, user.Status, user.ID)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 // --- Identity Repository ---
 
-type PostgresIdentityRepo struct { db *sql.DB }
+type PostgresIdentityRepo struct{ db *sql.DB }
 
 func (r *PostgresIdentityRepo) Create(ctx context.Context, id *domain.Identity) error {
 	query := `
@@ -320,7 +351,7 @@ func (r *PostgresIdentityRepo) scanIdentity(row *sql.Row) (*domain.Identity, err
 	var ident domain.Identity
 	var verifiedAt sql.NullTime
 	if err := row.Scan(&ident.ID, &ident.EkaID, &ident.UserID, &ident.Status, &ident.VerificationLevel, &verifiedAt, &ident.CreatedAt, &ident.UpdatedAt); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	if verifiedAt.Valid {
 		ident.VerifiedAt = &verifiedAt.Time
@@ -329,6 +360,12 @@ func (r *PostgresIdentityRepo) scanIdentity(row *sql.Row) (*domain.Identity, err
 }
 
 func (r *PostgresIdentityRepo) List(ctx context.Context, limit, offset int) ([]*domain.Identity, int, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
 	var total int
 	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM identities`).Scan(&total)
 	if err != nil {
@@ -342,7 +379,7 @@ func (r *PostgresIdentityRepo) List(ctx context.Context, limit, offset int) ([]*
 	}
 	defer rows.Close()
 
-	var results []*domain.Identity
+	results := make([]*domain.Identity, 0)
 	for rows.Next() {
 		var ident domain.Identity
 		var verifiedAt sql.NullTime
@@ -354,24 +391,30 @@ func (r *PostgresIdentityRepo) List(ctx context.Context, limit, offset int) ([]*
 		}
 		results = append(results, &ident)
 	}
-	return results, total, nil
+	return results, total, rows.Err()
 }
 
 func (r *PostgresIdentityRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
 	query := `UPDATE identities SET status = $1, updated_at = NOW() WHERE id = $2`
-	_, err := r.db.ExecContext(ctx, query, status, id)
-	return err
+	res, err := r.db.ExecContext(ctx, query, status, id)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 func (r *PostgresIdentityRepo) UpdateVerificationLevel(ctx context.Context, id uuid.UUID, level string, verifiedAt *time.Time) error {
 	query := `UPDATE identities SET verification_level = $1, verified_at = $2, updated_at = NOW() WHERE id = $3`
-	_, err := r.db.ExecContext(ctx, query, level, verifiedAt, id)
-	return err
+	res, err := r.db.ExecContext(ctx, query, level, verifiedAt, id)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 // --- Profile Repository ---
 
-type PostgresProfileRepo struct { db *sql.DB }
+type PostgresProfileRepo struct{ db *sql.DB }
 
 func (r *PostgresProfileRepo) Create(ctx context.Context, p *domain.Profile) error {
 	metaJSON, _ := json.Marshal(p.Metadata)
@@ -396,17 +439,35 @@ func (r *PostgresProfileRepo) GetByIdentityID(ctx context.Context, identityID uu
 	var metaBytes []byte
 	err := row.Scan(&p.IdentityID, &p.LegalName, &p.DateOfBirth, &gender, &photo, &phone, &email, &addr, &city, &state, &postal, &country, &metaBytes, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
-	if gender.Valid { p.Gender = gender.String }
-	if photo.Valid { p.ProfilePhotoURL = photo.String }
-	if phone.Valid { p.Phone = phone.String }
-	if email.Valid { p.Email = email.String }
-	if addr.Valid { p.AddressLine1 = addr.String }
-	if city.Valid { p.City = city.String }
-	if state.Valid { p.State = state.String }
-	if postal.Valid { p.PostalCode = postal.String }
-	if country.Valid { p.Country = country.String }
+	if gender.Valid {
+		p.Gender = gender.String
+	}
+	if photo.Valid {
+		p.ProfilePhotoURL = photo.String
+	}
+	if phone.Valid {
+		p.Phone = phone.String
+	}
+	if email.Valid {
+		p.Email = email.String
+	}
+	if addr.Valid {
+		p.AddressLine1 = addr.String
+	}
+	if city.Valid {
+		p.City = city.String
+	}
+	if state.Valid {
+		p.State = state.String
+	}
+	if postal.Valid {
+		p.PostalCode = postal.String
+	}
+	if country.Valid {
+		p.Country = country.String
+	}
 	if len(metaBytes) > 0 {
 		_ = json.Unmarshal(metaBytes, &p.Metadata)
 	}
@@ -416,37 +477,49 @@ func (r *PostgresProfileRepo) GetByIdentityID(ctx context.Context, identityID uu
 func (r *PostgresProfileRepo) FindByPhone(ctx context.Context, phone string) ([]*domain.Profile, error) {
 	query := `SELECT identity_id, legal_name, TO_CHAR(date_of_birth, 'YYYY-MM-DD'), phone, email FROM profiles WHERE phone = $1`
 	rows, err := r.db.QueryContext(ctx, query, phone)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	var results []*domain.Profile
 	for rows.Next() {
 		var p domain.Profile
 		var ph, em sql.NullString
 		if err := rows.Scan(&p.IdentityID, &p.LegalName, &p.DateOfBirth, &ph, &em); err == nil {
-			if ph.Valid { p.Phone = ph.String }
-			if em.Valid { p.Email = em.String }
+			if ph.Valid {
+				p.Phone = ph.String
+			}
+			if em.Valid {
+				p.Email = em.String
+			}
 			results = append(results, &p)
 		}
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
 func (r *PostgresProfileRepo) FindByEmail(ctx context.Context, email string) ([]*domain.Profile, error) {
 	query := `SELECT identity_id, legal_name, TO_CHAR(date_of_birth, 'YYYY-MM-DD'), phone, email FROM profiles WHERE LOWER(email) = LOWER($1)`
 	rows, err := r.db.QueryContext(ctx, query, email)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	var results []*domain.Profile
 	for rows.Next() {
 		var p domain.Profile
 		var ph, em sql.NullString
 		if err := rows.Scan(&p.IdentityID, &p.LegalName, &p.DateOfBirth, &ph, &em); err == nil {
-			if ph.Valid { p.Phone = ph.String }
-			if em.Valid { p.Email = em.String }
+			if ph.Valid {
+				p.Phone = ph.String
+			}
+			if em.Valid {
+				p.Email = em.String
+			}
 			results = append(results, &p)
 		}
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
 func (r *PostgresProfileRepo) FindPotentialDuplicates(ctx context.Context, legalName, dob, phone, email string) ([]*domain.Profile, error) {
@@ -454,10 +527,12 @@ func (r *PostgresProfileRepo) FindPotentialDuplicates(ctx context.Context, legal
 		SELECT identity_id, legal_name, TO_CHAR(date_of_birth, 'YYYY-MM-DD'), phone, email, profile_photo_url, metadata
 		FROM profiles
 		WHERE (phone = $1 AND $1 != '')
-		   OR (email = $2 AND $2 != '')
+		   OR (LOWER(email) = LOWER($2) AND $2 != '')
 		   OR (LOWER(legal_name) = LOWER($3) AND date_of_birth = $4::date)
 		   OR (metadata ? 'face_embedding')
 		   OR (profile_photo_url IS NOT NULL AND profile_photo_url != '')
+		ORDER BY created_at DESC
+		LIMIT 500
 	`
 	rows, err := r.db.QueryContext(ctx, query, phone, email, legalName, dob)
 	if err != nil {
@@ -471,16 +546,22 @@ func (r *PostgresProfileRepo) FindPotentialDuplicates(ctx context.Context, legal
 		var pPhone, pEmail, pPhoto sql.NullString
 		var metaBytes []byte
 		if err := rows.Scan(&p.IdentityID, &p.LegalName, &p.DateOfBirth, &pPhone, &pEmail, &pPhoto, &metaBytes); err == nil {
-			if pPhone.Valid { p.Phone = pPhone.String }
-			if pEmail.Valid { p.Email = pEmail.String }
-			if pPhoto.Valid { p.ProfilePhotoURL = pPhoto.String }
+			if pPhone.Valid {
+				p.Phone = pPhone.String
+			}
+			if pEmail.Valid {
+				p.Email = pEmail.String
+			}
+			if pPhoto.Valid {
+				p.ProfilePhotoURL = pPhoto.String
+			}
 			if len(metaBytes) > 0 {
 				_ = json.Unmarshal(metaBytes, &p.Metadata)
 			}
 			results = append(results, &p)
 		}
 	}
-	return results, nil
+	return results, rows.Err()
 }
 
 func (r *PostgresProfileRepo) Update(ctx context.Context, p *domain.Profile) error {
@@ -492,16 +573,19 @@ func (r *PostgresProfileRepo) Update(ctx context.Context, p *domain.Profile) err
 			postal_code = $10, country = $11, metadata = $12, updated_at = NOW()
 		WHERE identity_id = $13
 	`
-	_, err := r.db.ExecContext(ctx, query,
+	res, err := r.db.ExecContext(ctx, query,
 		p.LegalName, p.DateOfBirth, p.Gender, p.ProfilePhotoURL, p.Phone, p.Email,
 		p.AddressLine1, p.City, p.State, p.PostalCode, p.Country, metaJSON, p.IdentityID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 // --- Organization Repository ---
 
-type PostgresOrganizationRepo struct { db *sql.DB }
+type PostgresOrganizationRepo struct{ db *sql.DB }
 
 func (r *PostgresOrganizationRepo) Create(ctx context.Context, org *domain.Organization) error {
 	query := `INSERT INTO organizations (id, name, slug, api_key_hash, status, webhook_url, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
@@ -514,8 +598,12 @@ func (r *PostgresOrganizationRepo) GetByID(ctx context.Context, id uuid.UUID) (*
 	var o domain.Organization
 	var hook sql.NullString
 	err := r.db.QueryRowContext(ctx, query, id).Scan(&o.ID, &o.Name, &o.Slug, &o.ApiKeyHash, &o.Status, &hook, &o.CreatedAt, &o.UpdatedAt)
-	if err != nil { return nil, err }
-	if hook.Valid { o.WebhookURL = hook.String }
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if hook.Valid {
+		o.WebhookURL = hook.String
+	}
 	return &o, nil
 }
 
@@ -524,31 +612,39 @@ func (r *PostgresOrganizationRepo) GetBySlug(ctx context.Context, slug string) (
 	var o domain.Organization
 	var hook sql.NullString
 	err := r.db.QueryRowContext(ctx, query, slug).Scan(&o.ID, &o.Name, &o.Slug, &o.ApiKeyHash, &o.Status, &hook, &o.CreatedAt, &o.UpdatedAt)
-	if err != nil { return nil, err }
-	if hook.Valid { o.WebhookURL = hook.String }
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if hook.Valid {
+		o.WebhookURL = hook.String
+	}
 	return &o, nil
 }
 
 func (r *PostgresOrganizationRepo) List(ctx context.Context) ([]*domain.Organization, error) {
-	query := `SELECT id, name, slug, api_key_hash, status, webhook_url, created_at, updated_at FROM organizations`
+	query := `SELECT id, name, slug, api_key_hash, status, webhook_url, created_at, updated_at FROM organizations ORDER BY name ASC`
 	rows, err := r.db.QueryContext(ctx, query)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
-	var list []*domain.Organization
+	list := make([]*domain.Organization, 0)
 	for rows.Next() {
 		var o domain.Organization
 		var hook sql.NullString
 		if err := rows.Scan(&o.ID, &o.Name, &o.Slug, &o.ApiKeyHash, &o.Status, &hook, &o.CreatedAt, &o.UpdatedAt); err == nil {
-			if hook.Valid { o.WebhookURL = hook.String }
+			if hook.Valid {
+				o.WebhookURL = hook.String
+			}
 			list = append(list, &o)
 		}
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 // --- QR Token Repository ---
 
-type PostgresQRRepo struct { db *sql.DB }
+type PostgresQRRepo struct{ db *sql.DB }
 
 func (r *PostgresQRRepo) CreateToken(ctx context.Context, qr *domain.QRToken) error {
 	scopesJSON, _ := json.Marshal(qr.AllowedScopes)
@@ -568,20 +664,23 @@ func (r *PostgresQRRepo) GetToken(ctx context.Context, token string) (*domain.QR
 	var qr domain.QRToken
 	var scopesBytes []byte
 	if err := row.Scan(&qr.ID, &qr.Token, &qr.IdentityID, &scopesBytes, &qr.IsUsed, &qr.ExpiresAt, &qr.CreatedAt); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	_ = json.Unmarshal(scopesBytes, &qr.AllowedScopes)
 	return &qr, nil
 }
 
 func (r *PostgresQRRepo) MarkTokenUsed(ctx context.Context, token string) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE qr_tokens SET is_used = TRUE WHERE token = $1`, token)
-	return err
+	res, err := r.db.ExecContext(ctx, `UPDATE qr_tokens SET is_used = TRUE WHERE token = $1`, token)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 // --- Verification Requests & Results ---
 
-type PostgresVerificationRepo struct { db *sql.DB }
+type PostgresVerificationRepo struct{ db *sql.DB }
 
 func (r *PostgresVerificationRepo) CreateRequest(ctx context.Context, req *domain.VerificationRequest) error {
 	scopesJSON, _ := json.Marshal(req.RequestedScopes)
@@ -609,7 +708,7 @@ func (r *PostgresVerificationRepo) GetRequestByID(ctx context.Context, id uuid.U
 	var scopesBytes []byte
 	err := row.Scan(&req.ID, &req.OrgID, &req.OrgName, &req.IdentityID, &req.EkaID, &scopesBytes, &req.Purpose, &req.Status, &approvedAt, &req.ExpiresAt, &req.CreatedAt)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	if approvedAt.Valid {
 		req.ApprovedAt = &approvedAt.Time
@@ -633,7 +732,7 @@ func (r *PostgresVerificationRepo) ListRequestsByIdentity(ctx context.Context, i
 	}
 	defer rows.Close()
 
-	var list []*domain.VerificationRequest
+	list := make([]*domain.VerificationRequest, 0)
 	for rows.Next() {
 		var req domain.VerificationRequest
 		var approvedAt sql.NullTime
@@ -646,7 +745,7 @@ func (r *PostgresVerificationRepo) ListRequestsByIdentity(ctx context.Context, i
 			list = append(list, &req)
 		}
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (r *PostgresVerificationRepo) ListRequestsByOrg(ctx context.Context, orgID uuid.UUID) ([]*domain.VerificationRequest, error) {
@@ -659,27 +758,34 @@ func (r *PostgresVerificationRepo) ListRequestsByOrg(ctx context.Context, orgID 
 		ORDER BY vr.created_at DESC
 	`
 	rows, err := r.db.QueryContext(ctx, query, orgID)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 
-	var list []*domain.VerificationRequest
+	list := make([]*domain.VerificationRequest, 0)
 	for rows.Next() {
 		var req domain.VerificationRequest
 		var approvedAt sql.NullTime
 		var scopesBytes []byte
 		if err := rows.Scan(&req.ID, &req.OrgID, &req.OrgName, &req.IdentityID, &req.EkaID, &scopesBytes, &req.Purpose, &req.Status, &approvedAt, &req.ExpiresAt, &req.CreatedAt); err == nil {
-			if approvedAt.Valid { req.ApprovedAt = &approvedAt.Time }
+			if approvedAt.Valid {
+				req.ApprovedAt = &approvedAt.Time
+			}
 			_ = json.Unmarshal(scopesBytes, &req.RequestedScopes)
 			list = append(list, &req)
 		}
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (r *PostgresVerificationRepo) UpdateRequestStatus(ctx context.Context, id uuid.UUID, status string, approvedAt *time.Time) error {
 	query := `UPDATE verification_requests SET status = $1, approved_at = $2 WHERE id = $3`
-	_, err := r.db.ExecContext(ctx, query, status, approvedAt, id)
-	return err
+	res, err := r.db.ExecContext(ctx, query, status, approvedAt, id)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 func (r *PostgresVerificationRepo) CreateResult(ctx context.Context, res *domain.VerificationResult) error {
@@ -700,7 +806,9 @@ func (r *PostgresVerificationRepo) GetResultByRequestID(ctx context.Context, req
 	var claimsBytes []byte
 	var verBy sql.NullString
 	err := r.db.QueryRowContext(ctx, query, requestID).Scan(&res.ID, &res.RequestID, &claimsBytes, &res.Status, &verBy, &res.CreatedAt)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, mapPGError(err)
+	}
 	if verBy.Valid {
 		p, _ := uuid.Parse(verBy.String)
 		res.VerifiedByActorID = &p
@@ -711,7 +819,7 @@ func (r *PostgresVerificationRepo) GetResultByRequestID(ctx context.Context, req
 
 // --- Audit Repository ---
 
-type PostgresAuditRepo struct { db *sql.DB }
+type PostgresAuditRepo struct{ db *sql.DB }
 
 func (r *PostgresAuditRepo) Record(ctx context.Context, ev *domain.AuditEvent) error {
 	metaJSON, _ := json.Marshal(ev.Metadata)
@@ -726,22 +834,54 @@ func (r *PostgresAuditRepo) Record(ctx context.Context, ev *domain.AuditEvent) e
 }
 
 func (r *PostgresAuditRepo) List(ctx context.Context, limit, offset int, actorID *uuid.UUID, resourceID string) ([]*domain.AuditEvent, int, error) {
-	var total int
-	_ = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events`).Scan(&total)
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
 
-	query := `
+	var conditions []string
+	var args []interface{}
+	argIdx := 1
+
+	if actorID != nil {
+		conditions = append(conditions, fmt.Sprintf("actor_id = $%d", argIdx))
+		args = append(args, *actorID)
+		argIdx++
+	}
+	if resourceID != "" {
+		conditions = append(conditions, fmt.Sprintf("resource_id = $%d", argIdx))
+		args = append(args, resourceID)
+		argIdx++
+	}
+
+	whereClause := ""
+	if len(conditions) > 0 {
+		whereClause = " WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	var total int
+	countQuery := "SELECT COUNT(*) FROM audit_events" + whereClause
+	if err := r.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	selectQuery := fmt.Sprintf(`
 		SELECT event_id, actor_id, actor_type, action, resource_type, resource_id, result, ip_address, user_agent, request_id, metadata, created_at
-		FROM audit_events
+		FROM audit_events%s
 		ORDER BY created_at DESC
-		LIMIT $1 OFFSET $2
-	`
-	rows, err := r.db.QueryContext(ctx, query, limit, offset)
+		LIMIT $%d OFFSET $%d
+	`, whereClause, argIdx, argIdx+1)
+
+	queryArgs := append(append([]interface{}{}, args...), limit, offset)
+	rows, err := r.db.QueryContext(ctx, selectQuery, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 
-	var events []*domain.AuditEvent
+	events := make([]*domain.AuditEvent, 0)
 	for rows.Next() {
 		var ev domain.AuditEvent
 		var actor sql.NullString
@@ -752,21 +892,27 @@ func (r *PostgresAuditRepo) List(ctx context.Context, limit, offset int, actorID
 				parsed, _ := uuid.Parse(actor.String)
 				ev.ActorID = &parsed
 			}
-			if ip.Valid { ev.IPAddress = ip.String }
-			if ua.Valid { ev.UserAgent = ua.String }
-			if reqID.Valid { ev.RequestID = reqID.String }
+			if ip.Valid {
+				ev.IPAddress = ip.String
+			}
+			if ua.Valid {
+				ev.UserAgent = ua.String
+			}
+			if reqID.Valid {
+				ev.RequestID = reqID.String
+			}
 			if len(metaBytes) > 0 {
 				_ = json.Unmarshal(metaBytes, &ev.Metadata)
 			}
 			events = append(events, &ev)
 		}
 	}
-	return events, total, nil
+	return events, total, rows.Err()
 }
 
 // --- Credentials Repository ---
 
-type PostgresCredentialRepo struct { db *sql.DB }
+type PostgresCredentialRepo struct{ db *sql.DB }
 
 func (r *PostgresCredentialRepo) Create(ctx context.Context, c *domain.Credential) error {
 	metaJSON, _ := json.Marshal(c.Metadata)
@@ -788,7 +934,7 @@ func (r *PostgresCredentialRepo) ListByIdentityID(ctx context.Context, identityI
 	}
 	defer rows.Close()
 
-	var list []*domain.Credential
+	list := make([]*domain.Credential, 0)
 	for rows.Next() {
 		var c domain.Credential
 		var exp sql.NullTime
@@ -801,7 +947,7 @@ func (r *PostgresCredentialRepo) ListByIdentityID(ctx context.Context, identityI
 			list = append(list, &c)
 		}
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (r *PostgresCredentialRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Credential, error) {
@@ -810,15 +956,19 @@ func (r *PostgresCredentialRepo) GetByID(ctx context.Context, id uuid.UUID) (*do
 	var exp sql.NullTime
 	var metaBytes []byte
 	err := r.db.QueryRowContext(ctx, query, id).Scan(&c.ID, &c.IdentityID, &c.Type, &c.IssuerName, &c.Status, &c.IssuedAt, &exp, &c.VerificationMethod, &metaBytes, &c.CreatedAt)
-	if err != nil { return nil, err }
-	if exp.Valid { c.ExpiresAt = &exp.Time }
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if exp.Valid {
+		c.ExpiresAt = &exp.Time
+	}
 	_ = json.Unmarshal(metaBytes, &c.Metadata)
 	return &c, nil
 }
 
 // --- Duplicate Flags ---
 
-type PostgresDuplicateRepo struct { db *sql.DB }
+type PostgresDuplicateRepo struct{ db *sql.DB }
 
 func (r *PostgresDuplicateRepo) CreateFlag(ctx context.Context, flag *domain.DuplicateFlag) error {
 	reasonsJSON, _ := json.Marshal(flag.MatchReasons)
@@ -840,7 +990,7 @@ func (r *PostgresDuplicateRepo) ListPending(ctx context.Context) ([]*domain.Dupl
 	}
 	defer rows.Close()
 
-	var flags []*domain.DuplicateFlag
+	flags := make([]*domain.DuplicateFlag, 0)
 	for rows.Next() {
 		var f domain.DuplicateFlag
 		var reasonsBytes []byte
@@ -858,19 +1008,22 @@ func (r *PostgresDuplicateRepo) ListPending(ctx context.Context) ([]*domain.Dupl
 			flags = append(flags, &f)
 		}
 	}
-	return flags, nil
+	return flags, rows.Err()
 }
 
 func (r *PostgresDuplicateRepo) ResolveFlag(ctx context.Context, id uuid.UUID, status string, reviewerID uuid.UUID) error {
 	now := time.Now().UTC()
 	query := `UPDATE duplicate_flags SET status = $1, reviewed_by = $2, reviewed_at = $3 WHERE id = $4`
-	_, err := r.db.ExecContext(ctx, query, status, reviewerID, now, id)
-	return err
+	res, err := r.db.ExecContext(ctx, query, status, reviewerID, now, id)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 // --- Document Repository ---
 
-type PostgresDocumentRepo struct { db *sql.DB }
+type PostgresDocumentRepo struct{ db *sql.DB }
 
 func (r *PostgresDocumentRepo) Create(ctx context.Context, doc *domain.IdentityDocument) error {
 	query := `
@@ -889,7 +1042,7 @@ func (r *PostgresDocumentRepo) GetByID(ctx context.Context, id uuid.UUID) (*doma
 	var doc domain.IdentityDocument
 	var content sql.NullString
 	if err := row.Scan(&doc.ID, &doc.IdentityID, &doc.DocumentType, &doc.DocumentName, &doc.MimeType, &doc.FileSize, &doc.SHA256Hash, &content, &doc.Status, &doc.CreatedAt); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	if content.Valid {
 		doc.FileContent = content.String
@@ -905,25 +1058,28 @@ func (r *PostgresDocumentRepo) ListByIdentityID(ctx context.Context, identityID 
 	}
 	defer rows.Close()
 
-	var docs []*domain.IdentityDocument
+	docs := make([]*domain.IdentityDocument, 0)
 	for rows.Next() {
 		var doc domain.IdentityDocument
 		if err := rows.Scan(&doc.ID, &doc.IdentityID, &doc.DocumentType, &doc.DocumentName, &doc.MimeType, &doc.FileSize, &doc.SHA256Hash, &doc.Status, &doc.CreatedAt); err == nil {
 			docs = append(docs, &doc)
 		}
 	}
-	return docs, nil
+	return docs, rows.Err()
 }
 
 func (r *PostgresDocumentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
 	query := `UPDATE identity_documents SET status = $1 WHERE id = $2`
-	_, err := r.db.ExecContext(ctx, query, status, id)
-	return err
+	res, err := r.db.ExecContext(ctx, query, status, id)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 // --- Amendment Repository ---
 
-type PostgresAmendmentRepo struct { db *sql.DB }
+type PostgresAmendmentRepo struct{ db *sql.DB }
 
 func (r *PostgresAmendmentRepo) Create(ctx context.Context, req *domain.AmendmentRequest) error {
 	reqChangesJSON, _ := json.Marshal(req.RequestedChanges)
@@ -965,13 +1121,13 @@ func (r *PostgresAmendmentRepo) ListByIdentityID(ctx context.Context, identityID
 	}
 	defer rows.Close()
 
-	var reqs []*domain.AmendmentRequest
+	reqs := make([]*domain.AmendmentRequest, 0)
 	for rows.Next() {
 		if req, err := r.scanAmendmentRow(rows); err == nil {
 			reqs = append(reqs, req)
 		}
 	}
-	return reqs, nil
+	return reqs, rows.Err()
 }
 
 func (r *PostgresAmendmentRepo) ListPending(ctx context.Context) ([]*domain.AmendmentRequest, error) {
@@ -988,21 +1144,26 @@ func (r *PostgresAmendmentRepo) ListPending(ctx context.Context) ([]*domain.Amen
 	}
 	defer rows.Close()
 
-	var reqs []*domain.AmendmentRequest
+	reqs := make([]*domain.AmendmentRequest, 0)
 	for rows.Next() {
 		if req, err := r.scanAmendmentRow(rows); err == nil {
 			reqs = append(reqs, req)
 		}
 	}
-	return reqs, nil
+	return reqs, rows.Err()
 }
 
 func (r *PostgresAmendmentRepo) ListAll(ctx context.Context, limit, offset int) ([]*domain.AmendmentRequest, int, error) {
-	if limit <= 0 {
+	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	var total int
-	_ = r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM identity_amendment_requests`).Scan(&total)
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM identity_amendment_requests`).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 
 	query := `
 		SELECT r.id, r.identity_id, i.eka_id, r.requested_changes, r.current_values, r.justification, r.document_ids, r.status, r.reviewed_by, r.reviewed_at, r.rejection_reason, r.created_at, r.updated_at
@@ -1017,13 +1178,13 @@ func (r *PostgresAmendmentRepo) ListAll(ctx context.Context, limit, offset int) 
 	}
 	defer rows.Close()
 
-	var reqs []*domain.AmendmentRequest
+	reqs := make([]*domain.AmendmentRequest, 0)
 	for rows.Next() {
 		if req, err := r.scanAmendmentRow(rows); err == nil {
 			reqs = append(reqs, req)
 		}
 	}
-	return reqs, total, nil
+	return reqs, total, rows.Err()
 }
 
 func (r *PostgresAmendmentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, status string, reviewerID *uuid.UUID, rejectionReason string) error {
@@ -1033,8 +1194,11 @@ func (r *PostgresAmendmentRepo) UpdateStatus(ctx context.Context, id uuid.UUID, 
 		SET status = $1, reviewed_by = $2, reviewed_at = $3, rejection_reason = $4, updated_at = $5
 		WHERE id = $6
 	`
-	_, err := r.db.ExecContext(ctx, query, status, reviewerID, now, rejectionReason, now, id)
-	return err
+	res, err := r.db.ExecContext(ctx, query, status, reviewerID, now, rejectionReason, now, id)
+	if err != nil {
+		return err
+	}
+	return checkRowsAffected(res)
 }
 
 func (r *PostgresAmendmentRepo) scanAmendment(row *sql.Row) (*domain.AmendmentRequest, error) {
@@ -1044,7 +1208,7 @@ func (r *PostgresAmendmentRepo) scanAmendment(row *sql.Row) (*domain.AmendmentRe
 	var revAt sql.NullTime
 
 	if err := row.Scan(&req.ID, &req.IdentityID, &req.EkaID, &reqJSON, &currJSON, &req.Justification, &docIDsJSON, &req.Status, &revBy, &revAt, &rejReason, &req.CreatedAt, &req.UpdatedAt); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	_ = json.Unmarshal(reqJSON, &req.RequestedChanges)
 	_ = json.Unmarshal(currJSON, &req.CurrentValues)

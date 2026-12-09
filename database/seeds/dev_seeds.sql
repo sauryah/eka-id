@@ -45,7 +45,7 @@ VALUES (
     'John Mathew',
     '1992-05-14',
     'MALE',
-    'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300&h=300&fit=crop&crop=faces',
+    '/avatars/john.svg',
     '+919876500001',
     'john.mathew@example.com',
     '42 Innovation Park, Koramangala',
